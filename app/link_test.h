@@ -21,16 +21,14 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-static void on_frame(uint8_t type, uint16_t seq, const uint8_t *payload, uint16_t len);
-static void send_frame(uint8_t type, const uint8_t *pl, uint16_t len);
-static uint8_t handle_mission_cmd(const uint8_t *pl, uint16_t len);
-static uint8_t handle_vision_adjust(const uint8_t *pl, uint16_t len);
-static uint8_t handle_stage_plan(const uint8_t *pl, uint16_t len);
-static uint8_t handle_waypoint_patch(const uint8_t *pl, uint16_t len);
-static void send_pose(void);
+/* ★注意：不要把 static 函数声明放到头文件里。
+ *   static 的含义是"只在本 .c 内可见"，写进头文件后，
+ *   每个 include 它的 .c 都会得到一份"已声明但从未定义"的函数，
+ *   GCC 会报 -Wunused-function（7 个警告就是这么来的）。
+ *   这些 handle_xxx / send_xxx 只服务 link_test.c 内部，
+ *   在 .c 里按"先定义后使用"或文件顶部前向声明即可。 */
+
 void LinkTest_Init(void);
-
-
 void LinkTest_Step(void);
 
 #endif /* LINK_TEST_H */

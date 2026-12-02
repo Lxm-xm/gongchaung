@@ -29,6 +29,11 @@
 #include "main.h"          /* HAL_GetTick()：毫秒计数 */
 #include <string.h>        /* memcpy */
 #include "cmsis_os.h"
+#include "bsp_can.h"
+#include "emm_v5.h"
+#include "odom.h"
+#include "chassis.h"     /* 底盘运动控制：航点 → 四轮转速 */
+#include "screen.h"
 
 /* 心跳周期。正式值 500ms：配合断链阈值，连丢 3 个心跳（1.5s）才判断开。
  * 太快浪费带宽，太慢则上位机要很久才发现车已经死了。
@@ -63,6 +68,10 @@ static uint8_t  s_cur_stage;
 /* 故障码，位定义见 frame.h 的 FAULT_xxx */
 static uint16_t s_fault;
 
+/* 任务码（0x10 收到的那 20 字节文本），只用于上屏显示，不参与逻辑。
+ * 多留 4 字节给结尾 '\0'，防止上位机发满 20 字节时越界。 */
+static char s_task_code[24];
+
 /* ── 断链检测 ──
  * 只在上位机“应该一直在”的时候检查（也就是车真的在跑的时候），
  * 停在台架上调试时几秒不发命令是很正常的，不能因此报故障。
@@ -91,21 +100,23 @@ static void send_frame(uint8_t type, const uint8_t *pl, uint16_t len);
 static void send_pose(void)
 {
     frame_pose_t p;
-
+    /* 里程计的更新在 LinkTest_Step() 里每 20ms 做一次
+     * （底盘控制也要用最新位姿，不能等 POSE 被打开才更新）。
+     * 这里只读，不再更新。 */
     /* ── 假数据 ──
      * 等 CAN 和陀螺仪接上，把下面几行换成真实值：
      *   p.x_mm / p.y_mm / p.yaw_ddeg  ← 里程计 + 陀螺仪
      *   p.vx_mmps / p.vy_mmps         ← 底盘
      *   p.enc_mask / p.imu_ok         ← 在线状态
      */
-    p.x_mm      = 0;
-    p.y_mm      = 0;
-    p.yaw_ddeg  = 0;
+    p.x_mm      = Odom_X();
+    p.y_mm      = Odom_Y();
+    p.yaw_ddeg  = (uint16_t)(Odom_YawDeg() * 10.0f);
     p.vx_mmps   = 0;
     p.vy_mmps   = 0;
     p.state     = (uint8_t)s_mission;   /* ← 接第 1 步做的状态机 */
     p.stage     = s_cur_stage;          /* ← 当前第几段（收到 0x11 时更新） */
-    p.enc_mask  = 0;                    /* 还没有编码器 */
+    p.enc_mask  = Emm_OnlineMask();                /* 还没有编码器 */
     p.imu_ok    = 0;                    /* 还没有陀螺仪 */
     p.fault     = s_fault;              /* 断链 / 电机掉线 / 打滑等 */
 
@@ -224,10 +235,9 @@ static uint8_t handle_waypoint_patch(const uint8_t *pl, uint16_t len)
  * 处理 0x15 视觉对位偏移
  * @return 0 成功 / 2 载荷不对
  *
- * 现在只做“校验 + 应答”：底盘和抓取还没做，收到偏移也无处可用。
- * 等 chassis.c 有了横向移动能力，这里改成：
- *     Chassis_MoveBy(v.dx_mm, v.dy_mm);   // 阻塞或非阻塞都行
- *     动作完成后 send_event(EVT_VISION_DONE, s_cur_stage, 0);
+ * 车体系偏移 (dx 右 / dy 前)，单位 mm。
+ * 直接交给底盘：Chassis_MoveBy() 只设定目标，不阻塞；
+ * 真正走到位后 chassis.c 会通过回调发 EVT_VISION_DONE。
  */
 static uint8_t handle_vision_adjust(const uint8_t *pl, uint16_t len)
 {
@@ -241,6 +251,11 @@ static uint8_t handle_vision_adjust(const uint8_t *pl, uint16_t len)
     /* 简单校验：偏移量不该是天文数字（±32000mm 超出场地范围，说明帧错位） */
     if ((v.dx_mm > 32000) || (v.dx_mm < -32000)) return 2U;
     if ((v.dy_mm > 32000) || (v.dy_mm < -32000)) return 2U;
+
+    /* 目标丢失（flags bit1）：不动，交给视觉下次重发 */
+    if ((v.flags & 0x02U) == 0U) {
+        Chassis_MoveBy(v.dx_mm, v.dy_mm);   /* 不阻塞，走下去后自动报 VISION_DONE */
+    }
 
     return 0U;
 }
@@ -326,7 +341,22 @@ static void send_frame(uint8_t type, const uint8_t *pl, uint16_t len)
 }
 
 /**
- * 收到一帧"CRC 校验通过"的数据后，由 Frame_Feed 回调进来。
+ * @brief 底盘事件回调：chassis.c 里发生"到位/段完成/对位完成/故障"时调过来
+ * @note  为什么用回调：chassis.c 是纯运动控制，不应该知道"帧怎么组"。
+ *        组帧和发送统一留在本文件，这样协议改动只影响一处。
+ */
+static void chassis_report(uint8_t evt, uint8_t arg1, uint8_t arg2)
+{
+    uint8_t e[3];
+
+    e[0] = evt;
+    e[1] = arg1;
+    e[2] = arg2;
+    send_frame(MSG_EVENT, e, 3U);
+}
+
+/**
+ * @brief 收到一帧"CRC 校验通过"的数据后，由 Frame_Feed 回调进来。
  * 现在只做一件事：把收到的命令字原样回一个 ACK。
  */
 static void on_frame(uint8_t type, uint16_t seq, const uint8_t *payload, uint16_t len)
@@ -344,7 +374,14 @@ static void on_frame(uint8_t type, uint16_t seq, const uint8_t *payload, uint16_
     case MSG_TASK_CODE:
         /* 任务码只用于屏显：必须正好 20 字节。
          * 长度不对就回 2，别让"发错的帧"被当成成功。 */
-        result = (len == 20U) ? 0U : 2U;
+        if (len == 20U) {
+            memset(s_task_code, 0, sizeof(s_task_code));
+            memcpy(s_task_code, payload, 20U);
+            Screen_SetTaskCode(s_task_code);
+            result = 0U;
+        } else {
+            result = 2U;
+        }
         break;
 
     case MSG_STAGE_PLAN:
@@ -413,6 +450,13 @@ void LinkTest_Init(void)
     Frame_Reset();      /* 清拆帧状态机与统计 */
     Nav_Init();         /* 清航点队列 */
     Uart1_Init();       /* 启动 USART1 单字节中断接收 */
+    Screen_Init();
+    BspCan_Init();
+    BspCan_SetRxCallback(Emm_OnCanRx);
+    Emm_Init();
+    Odom_Init();
+    Chassis_Init();                 /* ★四台电机全部使能（原来只使能了 1 号） */
+    Chassis_SetEventCallback(chassis_report);
 }
 
 /**
@@ -435,7 +479,16 @@ void LinkTest_Step(void)
      * 上位机侧如果是按固定 4 字节解析的，注意这里长度变成了 5，帧里的 len 字段会跟着变。
      * 定位完把 hb[1..4] 恢复成 0、长度改回 4 即可。 */
     uint8_t  hb[9];   
-
+    Emm_Poll(now);              /* 每 20ms 向四台电机要一次位置 */
+    BspCan_Poll();              /* 把收到的 CAN 回包派发给 emm_v5 解析 */
+    Odom_Update();              /* ★里程计：用最新的编码器值更新 x/y/yaw */
+    /* ★底盘：RUN 时跟航点走，其它状态一律停 */
+    if (s_mission == MISSION_RUN) {
+        Chassis_Update();
+    } else {
+        Chassis_Stop();
+    }
+    Screen_Poll();              /* 串口屏：把缓冲里的指令往外推（非阻塞） */
     /* ① 收帧 */
     while (Uart1_Read(&b, 1) == 1) {
         Frame_Feed(b, on_frame);
@@ -449,12 +502,10 @@ void LinkTest_Step(void)
     }
 #endif
 
-    /* ③ 停稳上报（新方案的关键：Pi 收到 STABLE 才做 AMCL 纠偏）
-     * 现在的"停稳"判定是简化的：底盘还没做，先认为"一旦被要求停，
-     * 100ms 后就一定停得住"。等 chassis.c 做好，把下面这句话换成
-     *     if (s_need_stable && (s_stable_sent == 0U) && Chassis_IsStill())
-     * 其余逻辑不用改。 */
-    if (s_need_stable != 0U) {
+    /* ③ 停稳上报（Pi 收到 STABLE 才做 AMCL 纠偏）
+     * 判定条件：被要求停车 && 四个轮子的指令转速已经都是 0 && 持续 100ms。
+     * 用指令转速而不是实测速度，是因为"电机已收到 0"就足够说明它不会继续加速。 */
+    if ((s_need_stable != 0U) && (Chassis_IsStill() != false)) {
         if (s_stable_sent == 0U) {
             if (s_still_armed == 0U) {
                 s_still_armed = 1U;
@@ -485,8 +536,21 @@ void LinkTest_Step(void)
             s_need_stable = 1U;                /* 停车了，通知 Pi 我停稳了 */
             s_stable_sent = 0U;
             s_still_armed = 0U;
+            Screen_SetHint("LINK LOST");
+        } else if (age <= 300U) {
+            Screen_SetHint("");                /* 链路正常：清掉提示 */
         }
     }
+
+    /* ⑤ 串口屏内容（内部有 dirty 判断，内容没变就不会真发） */
+    switch (s_mission) {
+    case MISSION_RUN:   Screen_SetState("RUN");   break;
+    case MISSION_HOLD:  Screen_SetState("HOLD");  break;
+    case MISSION_DONE:  Screen_SetState("DONE");  break;
+    case MISSION_FAULT: Screen_SetState("FAULT"); break;
+    default:            Screen_SetState("IDLE");  break;
+    }
+    Screen_SetStage(s_cur_stage);
 
     /* ── 2) 到点就发心跳 ──
      * 用"当前时间 - 上次时间 >= 周期"而不是定时器，
