@@ -1,281 +1,1733 @@
+#include "Emm_V5.h"
+
+/**********************************************************
+***	Emm_V5.0步进闭环控制例程
+***	编写作者：ZHANGDATOU
+***	技术支持：张大头闭环伺服
+***	淘宝店铺：https://zhangdatou.taobao.com
+***	CSDN博客：http s://blog.csdn.net/zhangdatou666
+***	qq交流群：262438510
+**********************************************************/
+
+__IO uint16_t MMCL_count = 0, MMCL_cmd[MMCL_LEN] = {0};
+
+/**********************************************************
+*** 触发动作命令
+**********************************************************/
 /**
- * @file    emm_v5.c
- * @brief   张大头 Emm_V5 步进闭环驱动（CAN）—— 使能 / 调速 / 读位置
- *
- * ══════════════════════════════════════════════════════════════════════
- * 一、Emm_V5 的 CAN 报文怎么组
- * ══════════════════════════════════════════════════════════════════════
- *   手册里的"串口命令"是：地址 + 命令字节 + 参数... + 校验 0x6B
- *   走 CAN 时：
- *     1) 把第一个字节（地址）搬到 CAN 的扩展帧 ID 里：  ID = 地址 << 8
- *     2) 剩下的字节（命令 + 参数 + 0x6B）原样放进数据段
- *
- *   例子：让 1 号电机使能
- *     串口写法： 01 F3 AB 01 00 6B
- *     CAN  写法：ID = 0x0100，数据 = F3 AB 01 00 6B（5 字节）
- *
- *   所以本文件里所有 emm_send(node, body, len) 的 body 都是"不含地址"的。
- *
- * ══════════════════════════════════════════════════════════════════════
- * 二、编码器怎么读、为什么要"解卷绕"
- * ══════════════════════════════════════════════════════════════════════
- *   电机回的位置是"单圈内的值"：0 ~ 16383（有的固件是 ×4 = 0~65535）。
- *   轮子一转过一整圈，这个值就从 16383 跳回 0（或从 0 跳到 16383）。
- *
- *   如果我们直接用它算位移，每转一圈就会突然出现一个 -16383 的巨大跳变，
- *   里程计会瞬间"倒退"半米。
- *
- *   解法：只关心"相邻两次读数的差"，并且把差值限制在 ±半圈以内：
- *     差值 >  +半圈  → 说明是"从大跳到小"，实际转了 差值 - 全圈
- *     差值 <  -半圈  → 说明是"从小跳到大"，实际转了 差值 + 全圈
- *   这就是下面的 unwrap()。前提：两次读数之间轮子转过的角度必须小于半圈
- *   （50Hz 读一次、最高转速下也不会超，所以安全）。
- *
- * ══════════════════════════════════════════════════════════════════════
- * 三、轮询策略
- * ══════════════════════════════════════════════════════════════════════
- *   CAN 是"问一句答一句"，电机不会主动上报位置。
- *   所以 Emm_Poll() 每次被调用，都向四台各问一次位置。
- *   主循环 20ms 转一圈 → 每台 50Hz 更新、位置延迟 ≤20ms。
- */
-#include "emm_v5.h"
-#include "bsp_can.h"
-#include <string.h>
-
-/* ── 功能码（来自 Emm_V5 手册 Rev1.3） ── */
-#define FC_ENABLE   0xF3U   /* 使能/失能 */
-#define FC_SPEED    0xF6U   /* 速度模式 */
-#define FC_STOP     0xFEU   /* 立即停止 */
-#define FC_READ_POS 0x36U   /* 读位置（单圈） */
-#define CHK         0x6BU   /* 固定校验字节 */
-
-/* 一圈的脉冲数。
- * 编码器 16384 线，驱动器内部 4 倍频 → 16384 × 4 = 65536。
- * ★如果发现"转一圈位置只跳了 16384"，把这里改成 16384。 */
-#define ENC_PER_REV 65536L
-
-/* 四台电机的节点地址：0=左前 1=右前 2=左后 3=右后
- * ★这个顺序必须和 odom.c 里的麦轮公式一致，否则车会走成斜的。 */
-static const uint8_t s_node[EMM_COUNT] = { 1U, 2U, 3U, 4U };
-
-static int32_t  s_pos[EMM_COUNT];     /* 解卷绕后的累计脉冲（可正可负、可超过一圈） */
-static int32_t  s_raw[EMM_COUNT];     /* 上一次收到的原始单圈值，用来算差值 */
-static uint32_t s_last_rx[EMM_COUNT]; /* 上一次收到该台回包的时刻，用于判在线 */
-static uint8_t  s_online;             /* bit0..3 在线位图，写进 POSE 的 enc_mask */
-
-/**
- * @brief 组一个扩展帧发出去
- * @param node 电机地址（1~4；0 表示广播）
- * @param body 命令字节数组（不含地址、含末尾 0x6B）
- * @param len  body 长度
- * @return 0 成功，非 0 失败（CAN 邮箱满等）
- */
-static uint8_t emm_send(uint8_t node, const uint8_t *body, uint8_t len)
+  * @brief    触发编码器校准
+  * @param    addr  ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Trig_Encoder_Cal(uint8_t addr)
 {
-    /* 地址左移 8 位放进扩展帧 ID，低 8 位是"包号"，Emm_V5 固定用 0 */
-    return BspCan_SendExt(((uint32_t)node << 8), body, len);
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x06;                       // 功能码
+  cmd[2] =  0x45;                       // 辅助码
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+	can_SendCmd(cmd, 4);
 }
 
 /**
- * @brief 初始化
- * @note  把"最后收到回包的时刻"设成 2 秒前，
- *        这样上电后 enc_mask 一开始就是 0（全离线），
- *        等真的收到回包才会变成 1。
- *        如果设成 0，"0 - 0 < 200ms" 会让上电头 200ms 误报"全部在线"。
- */
-void Emm_Init(void)
+  * @brief    重启电机（Y42）
+  * @param    addr  ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Reset_Motor(uint8_t addr)
 {
-    uint8_t i;
-
-    memset(s_pos, 0, sizeof(s_pos));
-    memset(s_raw, 0, sizeof(s_raw));
-
-    for (i = 0U; i < EMM_COUNT; i++) {
-        s_last_rx[i] = HAL_GetTick() - 2000U;   /* 无符号回绕在这里正好是"2 秒前" */
-    }
-    s_online = 0U;
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x08;                       // 功能码
+  cmd[2] =  0x97;                       // 辅助码
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+	can_SendCmd(cmd, 4);
 }
 
 /**
- * @brief 使能 / 失能一台电机
- * @param idx 0~3
- * @param en  true=使能（电机上锁，可以接受速度命令），false=失能（可手动转）
- * @return 0 成功
- * @note  失能后电机不再保持力矩，推车时会很轻松 —— 调试里程计时有用。
- */
-uint8_t Emm_Enable(uint8_t idx, bool en)
+  * @brief    将当前位置清零
+  * @param    addr  ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Reset_CurPos_To_Zero(uint8_t addr)
 {
-    uint8_t b[5];
-
-    if (idx >= EMM_COUNT) return 1U;
-
-    b[0] = FC_ENABLE;
-    b[1] = 0xABU;                       /* 手册规定的固定字节 */
-    b[2] = en ? 0x01U : 0x00U;          /* 01 = 使能，00 = 失能 */
-    b[3] = 0x00U;                       /* 同步标志：0 = 立即执行 */
-    b[4] = CHK;
-
-    return emm_send(s_node[idx], b, 5U);
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x0A;                       // 功能码
+  cmd[2] =  0x6D;                       // 辅助码
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+	can_SendCmd(cmd, 4);
 }
 
 /**
- * @brief 速度模式：设定转速
- * @param idx 0~3
- * @param rpm 目标转速，正=正转，负=反转，0=停
- * @return 0 成功
- *
- * @note  方向约定：b[1]=0x00 为 CW（顺时针），0x01 为 CCW（逆时针）。
- *        "哪边算正转"取决于电机装在车的哪一侧、辊子怎么装。
- *        台架测试时如果某个轮子和别人反向，最简单的修法不是改这里，
- *        而是在 chassis 层加一张 invert 表 —— 让驱动层保持对称。
- *
- * @note  加速度档位 b[4]=200 是 0~255 的档位（不是 mm/s²）。
- *        太小会"一顿一顿"，太大起步会打滑。台架上试出来最合适的值。
- */
-uint8_t Emm_SetSpeed(uint8_t idx, int16_t rpm)
+  * @brief    解除堵转保护
+  * @param    addr  ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Reset_Clog_Pro(uint8_t addr)
 {
-    uint8_t  b[7];
-    uint16_t mag;
-
-    if (idx >= EMM_COUNT) return 1U;
-
-    b[0] = FC_SPEED;
-    b[1] = (rpm >= 0) ? 0x00U : 0x01U;  /* ★轮子装反就翻这一位 */
-    /* 手册里速度是无符号 16 位 + 一个方向字节，所以要自己取绝对值。
-     * 注意先转 int32 再取负：直接对 int16_t 的 -32768 取负会溢出。 */
-    mag  = (rpm >= 0) ? (uint16_t)rpm : (uint16_t)(-(int32_t)rpm);
-    b[2] = (uint8_t)(mag >> 8);         /* 高字节在前（手册规定，不是小端） */
-    b[3] = (uint8_t)(mag & 0xFFU);
-    b[4] = 200U;                        /* 加速度档位 */
-    b[5] = 0x00U;                       /* 同步标志：0 = 立即执行 */
-    b[6] = CHK;
-
-    return emm_send(s_node[idx], b, 7U);
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x0E;                       // 功能码
+  cmd[2] =  0x52;                       // 辅助码
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 4);
 }
 
 /**
- * @brief 全部立即停止（广播）
- * @note  地址 0 在 Emm_V5 里是广播地址，一条命令四台全停。
- *        急停用它：四台在同一个 CAN 帧里同时收到，不会出现"一台停了另一台还在转"。
- *        ★如果你的驱动器固件不支持广播，改成 for 循环逐台发即可。
- */
-uint8_t Emm_AllStop(void)
+  * @brief    恢复出厂设置
+  * @param    addr  ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Restore_Motor(uint8_t addr)
 {
-    uint8_t b[4] = { FC_STOP, 0x98U, 0x00U, CHK };   /* 98 = 手册规定的固定字节 */
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x0F;                       // 功能码
+  cmd[2] =  0x5F;                       // 辅助码
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+	can_SendCmd(cmd, 4);
+}
 
-    return emm_send(0U, b, 4U);         /* 广播 */
+/**********************************************************
+*** 运动控制命令
+**********************************************************/
+/**
+  * @brief    多电机命令（Y42）
+  * @param    addr  ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Multi_Motor_Cmd(uint8_t addr)
+{
+  uint16_t i = 0, j = 0, len = 0; __IO static uint8_t cmd[MMCL_LEN] = {0};
+  
+	// 多电机命令长度大于0
+	if(MMCL_count > 0)
+	{
+		// 多电机命令的总字节数
+		len = MMCL_count + 5;
+		
+		// 装载命令
+		cmd[0] = addr;                       // 地址
+		cmd[1] = 0xAA;                       // 功能码
+		cmd[2] = (uint8_t)(len >> 8);				 // 总字节数高8位
+		cmd[3] = (uint8_t)(len); 		 				 // 总字节数低8位
+		for(i=0,j=4; i < MMCL_count; i++,j++) { cmd[j] = MMCL_cmd[i]; }
+		cmd[j] = 0x6B; ++j;                  // 校验字节
+		
+		// 发送命令
+		can_SendCmd(cmd, j); MMCL_count = 0;
+	}
+	else
+	{
+		MMCL_count = 0;
+	}
 }
 
 /**
- * @brief 解卷绕：把"单圈值"的跳变折算成"真实转过的增量"
- * @param raw  本次收到的单圈值
- * @param last 上次收到的单圈值
- * @return 两次之间真实转过的脉冲数（可正可负，绝对值 < 半圈）
- */
-static int32_t unwrap(int32_t raw, int32_t last)
+  * @brief    使能信号控制
+  * @param    addr  ：电机地址
+  * @param    state ：使能状态     ，true为使能电机，false为关闭电机
+  * @param    snF   ：多机同步标志 ，false为不启用，true为启用
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_En_Control(uint8_t addr, bool state, bool snF)
 {
-    int32_t d = raw - last;
-
-    if (d >  (ENC_PER_REV / 2)) d -= ENC_PER_REV;   /* 从大跳到小 → 其实是正转 */
-    if (d < -(ENC_PER_REV / 2)) d += ENC_PER_REV;   /* 从小跳到大 → 其实是反转 */
-
-    return d;
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0xF3;                       // 功能码
+  cmd[2] =  0xAB;                       // 辅助码
+  cmd[3] =  (uint8_t)state;             // 使能状态
+  cmd[4] =  snF;                        // 多机同步运动标志
+  cmd[5] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 6);
 }
 
 /**
- * @brief 周期任务：判在线 + 轮询四台位置
- * @param now_ms 当前毫秒（主循环传进来，避免函数内多次调 HAL_GetTick）
- * @note  主循环每 20ms 调一次。
- *
- * @note  ★这里改成"一次问完四台"。
- *        原先是"每 5ms 轮一台"，但本函数实际是 20ms 才被调用一次，
- *        于是每台要 80ms 才轮到一次（12.5Hz），位置延迟最多 80ms ——
- *        车以 400mm/s 跑时，80ms 就是 32mm 的定位滞后，太大。
- *        现在四台一起问：每台 50Hz、延迟 ≤20ms，
- *        CAN 负载只有 4 帧/20ms（1Mbps 下约 0.5%），完全无压力。
- */
-void Emm_Poll(uint32_t now_ms)
+  * @brief    速度模式
+  * @param    addr：电机地址
+  * @param    dir ：方向       ，0为CW，其余值为CCW
+  * @param    vel ：速度       ，范围0 - 5000RPM
+  * @param    acc ：加速度     ，范围0 - 255，注意：0是直接启动
+  * @param    snF ：多机同步标志，false为不启用，true为启用
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Vel_Control(uint8_t addr, uint8_t dir, uint16_t vel, uint8_t acc, bool snF)
 {
-    uint8_t b[2] = { FC_READ_POS, CHK };
-    uint8_t i;
+  __IO static uint8_t cmd[16] = {0};
 
-    /* ① 在线判定：200ms 内收到过回包就算在线。
-     *    200ms = 10 个轮询周期，容忍偶尔丢一两帧 CAN。 */
-    s_online = 0U;
-    for (i = 0U; i < EMM_COUNT; i++) {
-        if ((now_ms - s_last_rx[i]) < 200U) {
-            s_online |= (uint8_t)(1U << i);
-        }
-    }
-
-    /* ② 四台各问一次位置（回包在中断里进队列，由 Emm_OnCanRx 解析） */
-    for (i = 0U; i < EMM_COUNT; i++) {
-        (void)emm_send(s_node[i], b, 2U);
-    }
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0xF6;                       // 功能码
+  cmd[2] =  dir;                        // 方向
+  cmd[3] =  (uint8_t)(vel >> 8);        // 速度(RPM)高8位字节
+  cmd[4] =  (uint8_t)(vel >> 0);        // 速度(RPM)低8位字节
+  cmd[5] =  acc;                        // 加速度，注意：0是直接启动
+  cmd[6] =  snF;                        // 多机同步运动标志
+  cmd[7] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 8);
 }
 
 /**
- * @brief 处理一条 CAN 收包（由 BspCan_Poll 派发过来）
- * @param id  扩展帧 ID（低 8 位是包号，高 8 位是地址）
- * @param d   数据段
- * @param len 数据长度
- *
- * 位置回包格式（7 字节）：
- *   d[0] = 0x36        功能码
- *   d[1] = 符号        0 = 正，1 = 负
- *   d[2..5] = 位置值   大端 32 位
- *   d[6] = 0x6B        校验
- *
- * @note  目前只处理"位置回包"。使能/调速的回包（如果有）不解析，
- *        所以 s_last_rx 只会在收到位置回包时刷新 —— 这正好，
- *        因为 Emm_Poll 每 20ms 就会问一次位置。
- */
-void Emm_OnCanRx(uint32_t id, const uint8_t *d, uint8_t len)
+  * @brief    位置模式
+  * @param    addr：电机地址
+  * @param    dir ：方向        ，0为CW，其余值为CCW
+  * @param    vel ：速度(RPM)   ，范围0 - 5000RPM
+  * @param    acc ：加速度      ，范围0 - 255，注意：0是直接启动
+  * @param    clk ：脉冲数      ，范围0- (2^32 - 1)个
+  * @param    raF ：运动标志，0为相对上一输入目标位置进行相对位置运动，1为绝对值运动，2相对当前电机实时位置进行相对位置运动
+  * @param    snF ：多机同步标志 ，false为不启用，true为启用
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Pos_Control(uint8_t addr, uint8_t dir, uint16_t vel, uint8_t acc, uint32_t clk, uint8_t raF, bool snF)
 {
-    uint8_t  node = (uint8_t)((id >> 8) & 0xFFU);   /* 从 ID 里取回地址 */
-    uint8_t  idx;
-    uint32_t v;
-    int32_t  raw;
+  __IO static uint8_t cmd[16] = {0};
 
-    /* ① 是我们要管的四台之一吗（地址 0 的广播回包会被忽略） */
-    for (idx = 0U; idx < EMM_COUNT; idx++) {
-        if (s_node[idx] == node) break;
-    }
-    if (idx >= EMM_COUNT) return;
-
-    /* ② 长度和功能码都得对，否则可能是别的报文（或半截帧） */
-    if (len < 7U) return;
-    if (d[0] != FC_READ_POS) return;
-
-    /* ③ 刷新在线时刻 */
-    s_last_rx[idx] = HAL_GetTick();
-
-    /* ④ 大端拼出 32 位位置值，再按符号字节决定正负 */
-    v   = ((uint32_t)d[2] << 24) | ((uint32_t)d[3] << 16) |
-          ((uint32_t)d[4] << 8)  |  (uint32_t)d[5];
-    raw = (d[1] != 0U) ? -(int32_t)v : (int32_t)v;
-
-    /* ⑤ 解卷绕后累加。s_raw 存的是"上一次的原始值"，供下次算差值 */
-    s_pos[idx] += unwrap(raw, s_raw[idx]);
-    s_raw[idx]  = raw;
+  // 装载命令
+  cmd[0]  =  addr;                      // 地址
+  cmd[1]  =  0xFD;                      // 功能码
+  cmd[2]  =  dir;                       // 方向
+  cmd[3]  =  (uint8_t)(vel >> 8);       // 速度(RPM)高8位字节
+  cmd[4]  =  (uint8_t)(vel >> 0);       // 速度(RPM)低8位字节 
+  cmd[5]  =  acc;                       // 加速度，注意：0是直接启动
+  cmd[6]  =  (uint8_t)(clk >> 24);      // 脉冲数(bit24 - bit31)
+  cmd[7]  =  (uint8_t)(clk >> 16);      // 脉冲数(bit16 - bit23)
+  cmd[8]  =  (uint8_t)(clk >> 8);       // 脉冲数(bit8  - bit15)
+  cmd[9]  =  (uint8_t)(clk >> 0);       // 脉冲数(bit0  - bit7 )
+  cmd[10] =  raF;                       // 相位/绝对标志，false为相对运动，true为绝对值运动
+  cmd[11] =  snF;                       // 多机同步运动标志，false为不启用，true为启用
+  cmd[12] =  0x6B;                      // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 13);
 }
 
 /**
- * @brief 取某台电机解卷绕后的累计脉冲（里程计用）
- * @note  这个值可以远远超过一圈（比如连续正转 10 圈 = 655360），
- *        正是 odom.c 需要的"连续位移量"。
- */
-int32_t Emm_PosTotal(uint8_t idx)
+  * @brief    设置快速位置模式的运动参数
+  * @param    addr：电机地址
+  * @param    vel ：速度(RPM)   ，范围0 - 5000RPM
+  * @param    acc ：加速度      ，范围0 - 255，注意：0是直接启动
+  * @param    raF ：运动标志，0为相对上一输入目标位置进行相对位置运动，1为绝对值运动，2相对当前电机实时位置进行相对位置运动
+  * @param    snF ：多机同步标志 ，false为不启用，true为启用
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Set_QPos_Params(uint8_t addr, uint16_t vel, uint8_t acc, uint8_t raF, bool snF)
 {
-    return (idx < EMM_COUNT) ? s_pos[idx] : 0;
+  __IO static uint8_t cmd[16] = {0};
+
+  // 装载命令
+  cmd[0]  =  addr;                      // 地址
+  cmd[1]  =  0xF1;                      // 功能码
+  cmd[2]  =  (uint8_t)(vel >> 8);       // 速度(RPM)高8位字节
+  cmd[3]  =  (uint8_t)(vel >> 0);       // 速度(RPM)低8位字节 
+  cmd[4]  =  acc;                       // 加速度，注意：0是直接启动
+  cmd[5] =  raF;                        // 相位/绝对标志，false为相对运动，true为绝对值运动
+  cmd[6] =  snF;                        // 多机同步运动标志，false为不启用，true为启用
+  cmd[7] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 8);
 }
 
 /**
- * @brief 取在线位图（bit0=左前 ... bit3=右后）
- * @note  0x0F = 四台都在线；写进 POSE 的 enc_mask，
- *        上位机据此判断"这个位姿可不可信"。
- */
-uint8_t Emm_OnlineMask(void)
+  * @brief    快速位置模式
+  * @param    addr：电机地址
+  * @param    clk ：脉冲数（带符号），默认16细分下+3200个脉冲电机转一圈，给-3200就反方向转一圈
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_QPos_Control(uint8_t addr, int32_t clk)
 {
-    return s_online;
+  __IO static uint8_t cmd[16] = {0};
+
+  // 装载命令
+  cmd[0]  =  addr;                      // 地址
+  cmd[1]  =  0xFC;                      // 功能码
+  cmd[2]  =  (uint8_t)(clk >> 24);      // 脉冲数(bit24 - bit31)
+  cmd[3]  =  (uint8_t)(clk >> 16);      // 脉冲数(bit16 - bit23)
+  cmd[4]  =  (uint8_t)(clk >> 8);       // 脉冲数(bit8  - bit15)
+  cmd[5]  =  (uint8_t)(clk >> 0);       // 脉冲数(bit0  - bit7 )
+  cmd[6] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 7);
 }
+
+/**
+  * @brief    立即停止
+  * @param    addr  ：电机地址
+  * @param    snF   ：多机同步标志，false为不启用，true为启用
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Stop_Now(uint8_t addr, bool snF)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0xFE;                       // 功能码
+  cmd[2] =  0x98;                       // 辅助码
+  cmd[3] =  snF;                        // 多机同步运动标志
+  cmd[4] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 5);
+}
+
+/**
+  * @brief    多机同步运动
+  * @param    addr  ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Synchronous_motion(uint8_t addr)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0xFF;                       // 功能码
+  cmd[2] =  0x66;                       // 辅助码
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 4);
+}
+
+/**********************************************************
+*** 原点回零命令
+**********************************************************/
+/**
+  * @brief    设置单圈回零的零点位置
+  * @param    addr  ：电机地址
+  * @param    svF   ：是否存储标志，false为不存储，true为存储
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Origin_Set_O(uint8_t addr, bool svF)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x93;                       // 功能码
+  cmd[2] =  0x88;                       // 辅助码
+  cmd[3] =  svF;                        // 是否存储标志，false为不存储，true为存储
+  cmd[4] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 5);
+}
+
+/**
+  * @brief    触发回零
+  * @param    addr   ：电机地址
+  * @param    o_mode ：回零模式，0为单圈就近回零，1为单圈方向回零，2为多圈无限位碰撞回零，3为多圈有限位开关回零
+  * @param    snF   ：多机同步标志，false为不启用，true为启用
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Origin_Trigger_Return(uint8_t addr, uint8_t o_mode, bool snF)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x9A;                       // 功能码
+  cmd[2] =  o_mode;                     // 回零模式，0为单圈就近回零，1为单圈方向回零，2为多圈无限位碰撞回零，3为多圈有限位开关回零
+  cmd[3] =  snF;                        // 多机同步运动标志，false为不启用，true为启用
+  cmd[4] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 5);
+}
+
+/**
+  * @brief    强制中断并退出回零
+  * @param    addr  ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Origin_Interrupt(uint8_t addr)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x9C;                       // 功能码
+  cmd[2] =  0x48;                       // 辅助码
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 4);
+}
+
+/**
+  * @brief    读取回零参数
+  * @param    addr     ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Origin_Read_Params(uint8_t addr)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x22;                       // 功能码
+  cmd[2] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 3);
+}
+
+/**
+  * @brief    修改回零参数
+  * @param    addr  ：电机地址
+  * @param    svF   ：是否存储标志，false为不存储，true为存储
+  * @param    o_mode ：回零模式，0为单圈就近回零，1为单圈方向回零，2为多圈无限位碰撞回零，3为多圈有限位开关回零
+  * @param    o_dir  ：回零方向，0为CW，其余值为CCW
+  * @param    o_vel  ：回零速度，单位：RPM（转/分钟）
+  * @param    o_tm   ：回零超时时间，单位：毫秒
+  * @param    sl_vel ：无限位碰撞回零检测转速，单位：RPM（转/分钟）
+  * @param    sl_ma  ：无限位碰撞回零检测电流，单位：Ma（毫安）
+  * @param    sl_ms  ：无限位碰撞回零检测时间，单位：Ms（毫秒）
+  * @param    potF   ：上电自动触发回零，false为不使能，true为使能
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Origin_Modify_Params(uint8_t addr, bool svF, uint8_t o_mode, uint8_t o_dir, uint16_t o_vel, uint32_t o_tm, uint16_t sl_vel, uint16_t sl_ma, uint16_t sl_ms, bool potF)
+{
+  __IO static uint8_t cmd[32] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x4C;                       // 功能码
+  cmd[2] =  0xAE;                       // 辅助码
+  cmd[3] =  svF;                        // 是否存储标志，false为不存储，true为存储
+  cmd[4] =  o_mode;                     // 回零模式，0为单圈就近回零，1为单圈方向回零，2为多圈无限位碰撞回零，3为多圈有限位开关回零
+  cmd[5] =  o_dir;                      // 回零方向
+  cmd[6]  =  (uint8_t)(o_vel >> 8);     // 回零速度(RPM)高8位字节
+  cmd[7]  =  (uint8_t)(o_vel >> 0);     // 回零速度(RPM)低8位字节 
+  cmd[8]  =  (uint8_t)(o_tm >> 24);     // 回零超时时间(bit24 - bit31)
+  cmd[9]  =  (uint8_t)(o_tm >> 16);     // 回零超时时间(bit16 - bit23)
+  cmd[10] =  (uint8_t)(o_tm >> 8);      // 回零超时时间(bit8  - bit15)
+  cmd[11] =  (uint8_t)(o_tm >> 0);      // 回零超时时间(bit0  - bit7 )
+  cmd[12] =  (uint8_t)(sl_vel >> 8);    // 无限位碰撞回零检测转速(RPM)高8位字节
+  cmd[13] =  (uint8_t)(sl_vel >> 0);    // 无限位碰撞回零检测转速(RPM)低8位字节 
+  cmd[14] =  (uint8_t)(sl_ma >> 8);     // 无限位碰撞回零检测电流(Ma)高8位字节
+  cmd[15] =  (uint8_t)(sl_ma >> 0);     // 无限位碰撞回零检测电流(Ma)低8位字节 
+  cmd[16] =  (uint8_t)(sl_ms >> 8);     // 无限位碰撞回零检测时间(Ms)高8位字节
+  cmd[17] =  (uint8_t)(sl_ms >> 0);     // 无限位碰撞回零检测时间(Ms)低8位字节
+  cmd[18] =  potF;                      // 上电自动触发回零，false为不使能，true为使能
+  cmd[19] =  0x6B;                      // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 20);
+}
+
+/**
+  * @brief    读取碰撞回零返回角度（X42S/Y42）
+  * @param    addr     ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void X_V2_Origin_Read_SL_RP(uint8_t addr)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x3F;                       // 功能码
+  cmd[2] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 3);
+}
+
+/**
+  * @brief    修改碰撞回零返回角度（X42S/Y42）
+  * @param    addr     ：电机地址
+  * @param    svF      ：是否存储标志，false为不存储，true为存储
+  * @param    sl_rp 	 ：碰撞回零返回角度，单位0.1°，即给40，就是4.0°
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void X_V2_Origin_Modify_SL_RP(uint8_t addr, bool svF, uint16_t sl_rp)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0]  =  addr;                      // 地址
+  cmd[1]  =  0x5C;                      // 功能码
+  cmd[2]  =  0xAC;                      // 辅助码
+  cmd[3]  =  svF;                       // 是否存储标志，false为不存储，true为存储
+  cmd[4]  =  (uint8_t)(sl_rp >> 8);			// 碰撞回零返回角度，单位0.1°
+	cmd[5]  =  (uint8_t)(sl_rp >> 0);
+  cmd[6]  =  0x6B;                      // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 7);
+}
+
+/**********************************************************
+*** 读取系统参数命令
+**********************************************************/
+/**
+  * @brief    定时返回信息命令（Y42）
+  * @param    addr  	：电机地址
+  * @param    s     	：系统参数类型
+	* @param    time_ms ：定时时间
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Auto_Return_Sys_Params_Timed(uint8_t addr, SysParams_t s, uint16_t time_ms)
+{
+  uint8_t i = 0; __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[i] = addr; ++i;                   // 地址
+
+  cmd[i] = 0x11; ++i;                   // 功能码
+
+  cmd[i] = 0x18; ++i;                   // 辅助码
+
+  switch(s)                             // 信息功能码
+  {
+    case S_VBUS : cmd[i] = 0x24; ++i; break;	// 读取总线电压
+		case S_CBUS : cmd[i] = 0x26; ++i; break;	// 读取总线电流
+    case S_CPHA : cmd[i] = 0x27; ++i; break;	// 读取相电流
+		case S_ENCO : cmd[i] = 0x29; ++i; break;	// 读取编码器原始值
+		case S_CLKC : cmd[i] = 0x30; ++i; break;	// 读取实时脉冲数
+    case S_ENCL : cmd[i] = 0x31; ++i; break;	// 读取经过线性化校准后的编码器值
+		case S_CLKI : cmd[i] = 0x32; ++i; break;	// 读取输入脉冲数
+    case S_TPOS : cmd[i] = 0x33; ++i; break;	// 读取电机目标位置
+    case S_SPOS : cmd[i] = 0x34; ++i; break;	// 读取电机实时设定的目标位置
+		case S_VEL  : cmd[i] = 0x35; ++i; break;	// 读取电机实时转速
+    case S_CPOS : cmd[i] = 0x36; ++i; break;	// 读取电机实时位置
+    case S_PERR : cmd[i] = 0x37; ++i; break;	// 读取电机位置误差
+		case S_VBAT : cmd[i] = 0x38; ++i; break;	// 读取多圈编码器电池电压（Y42）
+		case S_TEMP : cmd[i] = 0x39; ++i; break;	// 读取电机实时温度（Y42）
+    case S_FLAG : cmd[i] = 0x3A; ++i; break;	// 读取电机状态标志位
+    case S_OFLAG: cmd[i] = 0x3B; ++i; break;	// 读取回零状态标志位
+		case S_OAF  : cmd[i] = 0x3C; ++i; break;	// 读取电机状态标志位 + 回零状态标志位（Y42）
+		case S_PIN  : cmd[i] = 0x3D; ++i; break;	// 读取引脚状态（Y42）
+    default: break;
+  }
+	
+	cmd[i] = (uint8_t)(time_ms >> 8);  ++i;	// 定时时间
+	cmd[i] = (uint8_t)(time_ms >> 0);  ++i;
+
+  cmd[i] = 0x6B; ++i;                   	// 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, i);
+}
+
+/**
+  * @brief    读取系统参数
+  * @param    addr  ：电机地址
+  * @param    s     ：系统参数类型
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Read_Sys_Params(uint8_t addr, SysParams_t s)
+{
+  uint8_t i = 0; __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[i] = addr; ++i;                   // 地址
+
+  switch(s)                             // 功能码
+  {
+    case S_VBUS : cmd[i] = 0x24; ++i; break;	// 读取总线电压
+		case S_CBUS : cmd[i] = 0x26; ++i; break;	// 读取总线电流
+    case S_CPHA : cmd[i] = 0x27; ++i; break;	// 读取相电流
+		case S_ENCO : cmd[i] = 0x29; ++i; break;	// 读取编码器原始值
+		case S_CLKC : cmd[i] = 0x30; ++i; break;	// 读取实时脉冲数
+    case S_ENCL : cmd[i] = 0x31; ++i; break;	// 读取经过线性化校准后的编码器值
+		case S_CLKI : cmd[i] = 0x32; ++i; break;	// 读取输入脉冲数
+    case S_TPOS : cmd[i] = 0x33; ++i; break;	// 读取电机目标位置
+    case S_SPOS : cmd[i] = 0x34; ++i; break;	// 读取电机实时设定的目标位置
+		case S_VEL  : cmd[i] = 0x35; ++i; break;	// 读取电机实时转速
+    case S_CPOS : cmd[i] = 0x36; ++i; break;	// 读取电机实时位置
+    case S_PERR : cmd[i] = 0x37; ++i; break;	// 读取电机位置误差
+		case S_VBAT : cmd[i] = 0x38; ++i; break;	// 读取多圈编码器电池电压（Y42）
+		case S_TEMP : cmd[i] = 0x39; ++i; break;	// 读取电机实时温度（Y42）
+    case S_FLAG : cmd[i] = 0x3A; ++i; break;	// 读取电机状态标志位
+    case S_OFLAG: cmd[i] = 0x3B; ++i; break;	// 读取回零状态标志位
+		case S_OAF  : cmd[i] = 0x3C; ++i; break;	// 读取电机状态标志位 + 回零状态标志位（Y42）
+		case S_PIN  : cmd[i] = 0x3D; ++i; break;	// 读取引脚状态（Y42）
+    default: break;
+  }
+
+  cmd[i] = 0x6B; ++i;                   // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, i);
+}
+
+/**********************************************************
+*** 读写驱动参数命令
+**********************************************************/
+/**
+  * @brief    修改电机ID地址
+  * @param    addr     ：电机地址
+  * @param    svF      ：是否存储标志，false为不存储，true为存储
+  * @param    id			 ：默认电机ID为1，可修改为1-255，0为广播地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Modify_Motor_ID(uint8_t addr, bool svF, uint8_t id)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0xAE;                       // 功能码
+  cmd[2] =  0x4B;                       // 辅助码
+  cmd[3] =  svF;                        // 是否存储标志，false为不存储，true为存储
+  cmd[4] =  id;                  				// 默认电机ID为1，可修改为1-255，0为广播地址
+  cmd[5] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 6);
+}
+
+/**
+  * @brief    修改细分值
+  * @param    addr     ：电机地址
+  * @param    svF      ：是否存储标志，false为不存储，true为存储
+  * @param    mstep		 ：默认细分为16，可修改为1-2556，0为256细分
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Modify_MicroStep(uint8_t addr, bool svF, uint8_t mstep)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x84;                       // 功能码
+  cmd[2] =  0x8A;                       // 辅助码
+  cmd[3] =  svF;                        // 是否存储标志，false为不存储，true为存储
+  cmd[4] =  mstep;                 	 		// 默认细分为16，可修改为1-2556，0为256细分
+  cmd[5] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 6);
+}
+
+/**
+  * @brief    修改掉电标志
+  * @param    addr     ：电机地址
+  * @param    pdf		 	 ：掉电标志
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Modify_PDFlag(uint8_t addr, bool pdf)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x50;                       // 功能码
+  cmd[2] =  pdf;                 	 			// 掉电标志
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 4);
+}
+
+/**
+  * @brief    读取选项参数状态（Y42）
+  * @param    addr     ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Read_Opt_Param_Sta(uint8_t addr)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x1A;                       // 功能码
+  cmd[2] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 3);
+}
+
+/**
+  * @brief    修改电机类型（Y42）
+  * @param    addr     ：电机地址
+  * @param    svF      ：是否存储标志，false为不存储，true为存储
+  * @param    mottype	 ：电机类型，默认为0，0表示1.8°步进电机，1表示0.9°步进电机
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Modify_Motor_Type(uint8_t addr, bool svF, bool mottype)
+{
+  __IO static uint8_t cmd[16] = {0}; uint8_t MotType = 0;
+  
+	if(mottype) { MotType = 25; } else { MotType = 50; }
+	
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0xD7;                       // 功能码
+  cmd[2] =  0x35;                       // 辅助码
+  cmd[3] =  svF;                        // 是否存储标志，false为不存储，true为存储
+  cmd[4] =  MotType;                 	 	// 电机类型，0表示0.9°步进电机，1表示1.8°步进电机
+  cmd[5] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 6);
+}
+
+/**
+  * @brief    修改固件类型（Y42）
+  * @param    addr     ：电机地址
+  * @param    svF      ：是否存储标志，false为不存储，true为存储
+  * @param    fwtype	 ：固件类型，默认为0，0为X固件，1为Emm固件
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Modify_Firmware_Type(uint8_t addr, bool svF, bool fwtype)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0xD5;                       // 功能码
+  cmd[2] =  0x69;                       // 辅助码
+  cmd[3] =  svF;                        // 是否存储标志，false为不存储，true为存储
+  cmd[4] =  fwtype;                 	 	// 电机类型，25表示0.9°步进电机，50表示1.8°步进电机
+  cmd[5] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 6);
+}
+
+/**
+  * @brief    修改开环/闭环控制模式（Y42）
+  * @param    addr     ：电机地址
+  * @param    svF      ：是否存储标志，false为不存储，true为存储
+  * @param    ctrl_mode：控制模式，默认为1,0为开环模式，1为闭环FOC模式
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Modify_Ctrl_Mode(uint8_t addr, bool svF, bool ctrl_mode)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x46;                       // 功能码
+  cmd[2] =  0x69;                       // 辅助码
+  cmd[3] =  svF;                        // 是否存储标志，false为不存储，true为存储
+  cmd[4] =  ctrl_mode;                  // 控制模式，默认为1,0为开环模式，1为闭环FOC模式
+  cmd[5] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 6);
+}
+
+/**
+  * @brief    修改电机运动正方向（Y42）
+  * @param    addr     ：电机地址
+  * @param    svF      ：是否存储标志，false为不存储，true为存储
+  * @param    dir			 ：电机运动正方向，默认为CW，0为CW（顺时针方向），1为CCW
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Modify_Motor_Dir(uint8_t addr, bool svF, bool dir)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0xD4;                       // 功能码
+  cmd[2] =  0x60;                       // 辅助码
+  cmd[3] =  svF;                        // 是否存储标志，false为不存储，true为存储
+  cmd[4] =  dir;                  			// 电机运动正方向，默认为CW，0为CW（顺时针方向），1为CCW
+  cmd[5] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 6);
+}
+
+/**
+  * @brief    修改锁定按键功能（Y42）
+  * @param    addr     ：电机地址
+  * @param    svF      ：是否存储标志，false为不存储，true为存储
+  * @param    lock		 ：锁定按键功能，默认为Disable，0为Disable，1为Enable
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Modify_Lock_Btn(uint8_t addr, bool svF, bool lock)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0xD0;                       // 功能码
+  cmd[2] =  0xB3;                       // 辅助码
+  cmd[3] =  svF;                        // 是否存储标志，false为不存储，true为存储
+  cmd[4] =  lock;                  			// 锁定按键功能，默认为Disable，0为Disable），1为Enable
+  cmd[5] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 6);
+}
+
+/**
+  * @brief    修改命令速度值是否缩小10倍输入（Y42）
+  * @param    addr     ：电机地址
+  * @param    svF      ：是否存储标志，false为不存储，true为存储
+  * @param    s_vel		 ：命令速度值是否缩小10倍输入，默认为Disable，0为Disable，1为Enable
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Modify_S_Vel(uint8_t addr, bool svF, bool s_vel)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x4F;                       // 功能码
+  cmd[2] =  0x71;                       // 辅助码
+  cmd[3] =  svF;                        // 是否存储标志，false为不存储，true为存储
+  cmd[4] =  s_vel;                  		// 命令速度值是否缩小10倍输入，默认为Disable，0为Disable，1为Enable
+  cmd[5] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 6);
+}
+
+/**
+  * @brief    修改开环模式工作电流
+  * @param    addr     ：电机地址
+  * @param    svF      ：是否存储标志，false为不存储，true为存储
+  * @param    om_ma 	 ：开环模式工作电流，单位mA
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Modify_OM_mA(uint8_t addr, bool svF, uint16_t om_ma)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x44;                       // 功能码
+  cmd[2] =  0x33;                       // 辅助码
+  cmd[3] =  svF;                        // 是否存储标志，false为不存储，true为存储
+  cmd[4] =  (uint8_t)(om_ma >> 8);			// 开环模式工作电流，单位mA
+	cmd[5] =  (uint8_t)(om_ma >> 0);
+  cmd[6] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 7);
+}
+
+/**
+  * @brief    修改闭环模式最大电流
+  * @param    addr     ：电机地址
+  * @param    svF      ：是否存储标志，false为不存储，true为存储
+  * @param    foc_mA 	 ：闭环模式最大电流，单位mA
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Modify_FOC_mA(uint8_t addr, bool svF, uint16_t foc_mA)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x45;                       // 功能码
+  cmd[2] =  0x66;                       // 辅助码
+  cmd[3] =  svF;                        // 是否存储标志，false为不存储，true为存储
+  cmd[4] =  (uint8_t)(foc_mA >> 8);			// 闭环模式最大电流，单位mA
+	cmd[5] =  (uint8_t)(foc_mA >> 0);
+  cmd[6] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 7);
+}
+
+/**
+  * @brief    读取PID参数
+  * @param    addr     ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Read_PID_Params(uint8_t addr)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x21;                       // 功能码
+  cmd[2] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 3);
+}
+
+/**
+  * @brief    修改PID参数
+  * @param    addr     ：电机地址
+  * @param    svF      ：是否存储标志，false为不存储，true为存储
+  * @param    kp 	 		 ：比例系数，默认为Y42/18000
+	* @param    ki 	 		 ：积分系数，默认为Y42/10
+	* @param    kd 	 		 ：微分系数，默认为Y42/18000
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Modify_PID_Params(uint8_t addr, bool svF, uint32_t kp, uint32_t ki, uint32_t kd)
+{
+  __IO static uint8_t cmd[20] = {0};
+  
+  // 装载命令
+  cmd[0]  =  addr;                      // 地址
+  cmd[1]  =  0x4A;                      // 功能码
+  cmd[2]  =  0xC3;                      // 辅助码
+  cmd[3]  =  svF;                       // 是否存储标志，false为不存储，true为存储
+  cmd[4]  =  (uint8_t)(kp >> 24);				// kp
+	cmd[5]  =  (uint8_t)(kp >> 16);
+	cmd[6]  =  (uint8_t)(kp >> 8);
+	cmd[7]  =  (uint8_t)(kp >> 0);
+	cmd[8]  =  (uint8_t)(ki >> 24);				// ki
+	cmd[9]  =  (uint8_t)(ki >> 16);
+	cmd[10] =  (uint8_t)(ki >> 8);
+	cmd[11] =  (uint8_t)(ki >> 0);
+	cmd[12] =  (uint8_t)(kd >> 24);				// kd
+	cmd[13] =  (uint8_t)(kd >> 16);
+	cmd[14] =  (uint8_t)(kd >> 8);
+	cmd[15] =  (uint8_t)(kd >> 0);
+  cmd[16] =  0x6B;                      // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 17);
+}
+
+/**
+  * @brief    读取DMX512协议参数（Y42）
+  * @param    addr     ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Read_DMX512_Params(uint8_t addr)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x49;                       // 功能码
+	cmd[2] =  0x78;                       // 辅助码
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 4);
+}
+
+/**
+  * @brief    读取DMX512协议参数（Y42）
+  * @param    addr  		：电机地址
+  * @param    svF   		：是否存储标志，false为不存储，true为存储
+  * @param    tch				：总通道数，默认为192，该值要与自身 DMX512 控制器的总通道数一样
+	* @param    nch				：每个电机占用的通道数，默认为1，1为单通道模式,2为双通道模式
+	* @param    mode			：运动模式，默认为1，0表示相对位置模式运动，1表示绝对坐标式位置运动
+	* @param    vel				：单通道模式的运动速度，默认值为1000， 单位RPM， 即1000RPM；
+	* @param    acc				：加速度，acc=加速数值/8=125，加速时间见说明书“5.3.12 位置模式控制（Emm）”
+	* @param    vel_step	：双通道模式速度步长，默认值为 10， 即电机运动速度为(通道值 * 10)RPM
+	* @param    pos_step	：双通道模式运动步长，默认值为 100， 即电机转动角度为(通道值 * 10.0)°
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Modify_DMX512_Params(uint8_t addr, bool svF, uint16_t tch, uint8_t nch, uint8_t mode, uint16_t vel, uint16_t acc, uint16_t vel_step, uint32_t pos_step)
+{
+  __IO static uint8_t cmd[32] = {0};
+  
+  // 装载命令
+  cmd[0]  =  addr;                      // 地址
+  cmd[1]  =  0xD9;                      // 功能码
+  cmd[2]  =  0x90;                      // 辅助码
+  cmd[3]  =  svF;                       // 是否存储标志，false为不存储，true为存储
+  cmd[4]  =  (uint8_t)(tch >> 8);     	// 总通道数
+  cmd[5]  =  (uint8_t)(tch >> 0);
+	cmd[6]  =  nch;                       // 每个电机占用的通道数
+	cmd[7]  =  mode;                      // 运动模式
+	cmd[8]  =  (uint8_t)(vel >> 8);     	// 单通道模式的运动速度
+  cmd[9]  =  (uint8_t)(vel >> 0);
+	cmd[10] =  (uint8_t)(acc >> 8);     	// 双通道模式速度步长
+  cmd[11] =  (uint8_t)(acc >> 0);
+	cmd[12] =  (uint8_t)(vel_step >> 8);  // 双通道模式速度步长
+  cmd[13] =  (uint8_t)(vel_step >> 0);
+  cmd[14]  = (uint8_t)(pos_step >> 24);	// 双通道模式运动步长
+  cmd[15]  = (uint8_t)(pos_step >> 16);
+  cmd[16] =  (uint8_t)(pos_step >> 8);
+  cmd[17] =  (uint8_t)(pos_step >> 0);
+  cmd[18] =  0x6B;                      // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 19);
+}
+
+/**
+  * @brief    读取位置到达窗口（Y42）
+  * @param    addr     ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Read_Pos_Window(uint8_t addr)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x41;                       // 功能码
+  cmd[2] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 3);
+}
+
+/**
+  * @brief    修改位置到达窗口（Y42）
+  * @param    addr     ：电机地址
+  * @param    svF      ：是否存储标志，false为不存储，true为存储
+  * @param    prw 	 	 ：位置到达窗口，默认值为8，即0.8°
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Modify_Pos_Window(uint8_t addr, bool svF, uint16_t prw)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0xD1;                       // 功能码
+  cmd[2] =  0x07;                       // 辅助码
+  cmd[3] =  svF;                        // 是否存储标志，false为不存储，true为存储
+  cmd[4] =  (uint8_t)(prw >> 8);				// 位置到达窗口，默认值为8，即0.8°
+	cmd[5] =  (uint8_t)(prw >> 0);
+  cmd[6] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 7);
+}
+
+/**
+  * @brief    读取过热过流保护检测阈值（Y42）
+  * @param    addr     ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Read_Otocp(uint8_t addr)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x13;                       // 功能码
+  cmd[2] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 3);
+}
+
+/**
+  * @brief    修改过热过流保护检测阈值（Y42）
+  * @param    addr     ：电机地址
+  * @param    svF      ：是否存储标志，false为不存储，true为存储
+  * @param    otp 	 	 ：过热保护检测阈值，默认100℃
+	* @param    ocp 	 	 ：过流保护检测阈值，默认6600mA
+	* @param    time_ms  ：过热过流检测时间，默认1000ms
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Modify_Otocp(uint8_t addr, bool svF, uint16_t otp, uint16_t ocp, uint16_t time_ms)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0]  =  addr;                      // 地址
+  cmd[1]  =  0xD3;                      // 功能码
+  cmd[2]  =  0x56;                      // 辅助码
+  cmd[3]  =  svF;                       // 是否存储标志，false为不存储，true为存储
+  cmd[4]  =  (uint8_t)(otp >> 8);				// 过热保护检测阈值
+	cmd[5]  =  (uint8_t)(otp >> 0);
+	cmd[6]  =  (uint8_t)(ocp >> 8);				// 过流保护检测阈值
+	cmd[7]  =  (uint8_t)(ocp >> 0);
+	cmd[8]  =  (uint8_t)(time_ms >> 8);		// 过热过流检测时间
+	cmd[9]  =  (uint8_t)(time_ms >> 0);
+  cmd[10] =  0x6B;                      // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 11);
+}
+
+/**
+  * @brief    读取心跳保护功能时间（Y42）
+  * @param    addr     ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Read_Heart_Protect(uint8_t addr)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x16;                       // 功能码
+  cmd[2] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 3);
+}
+
+/**
+  * @brief    修改心跳保护功能时间（Y42）
+  * @param    addr     ：电机地址
+  * @param    svF      ：是否存储标志，false为不存储，true为存储
+  * @param    hp 	 	 	 ：心跳保护时间，单位：ms
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Modify_Heart_Protect(uint8_t addr, bool svF, uint32_t hp)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0]  =  addr;                      // 地址
+  cmd[1]  =  0x68;                      // 功能码
+  cmd[2]  =  0x38;                      // 辅助码
+  cmd[3]  =  svF;                       // 是否存储标志，false为不存储，true为存储
+  cmd[4]  =  (uint8_t)(hp >> 24);				// 心跳保护时间，单位：ms
+	cmd[5]  =  (uint8_t)(hp >> 16);
+	cmd[6]  =  (uint8_t)(hp >> 8);
+	cmd[7]  =  (uint8_t)(hp >> 0);
+  cmd[8]  =  0x6B;                      // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 9);
+}
+
+/**
+  * @brief    读取积分限幅/刚性系数（Y42）
+  * @param    addr     ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Read_Integral_Limit(uint8_t addr)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x23;                       // 功能码
+  cmd[2] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 3);
+}
+
+/**
+  * @brief    修改积分限幅/刚性系数（Y42）
+  * @param    addr     ：电机地址
+  * @param    svF      ：是否存储标志，false为不存储，true为存储
+  * @param    il 	 	 	 ：积分限幅，默认值为65535
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Modify_Integral_Limit(uint8_t addr, bool svF, uint32_t il)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0]  =  addr;                      // 地址
+  cmd[1]  =  0x4B;                      // 功能码
+  cmd[2]  =  0x57;                      // 辅助码
+  cmd[3]  =  svF;                       // 是否存储标志，false为不存储，true为存储
+  cmd[4]  =  (uint8_t)(il >> 24);				// 心跳保护时间，单位：ms
+	cmd[5]  =  (uint8_t)(il >> 16);
+	cmd[6]  =  (uint8_t)(il >> 8);
+	cmd[7]  =  (uint8_t)(il >> 0);
+  cmd[8]  =  0x6B;                      // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 9);
+}
+
+/**********************************************************
+*** 读取所有驱动参数命令
+**********************************************************/
+/**
+  * @brief    读取系统状态参数
+  * @param    addr     ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Read_System_State_Params(uint8_t addr)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x43;                       // 功能码
+	cmd[2] =  0x7A;                       // 辅助码
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 4);
+}
+
+/**
+  * @brief    读取驱动配置参数
+  * @param    addr     ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_Read_Motor_Conf_Params(uint8_t addr)
+{
+  __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x42;                       // 功能码
+	cmd[2] =  0x6C;                       // 辅助码
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 发送命令
+  can_SendCmd(cmd, 4);
+}
+
+
+
+/**
+***********************************************************
+***********************************************************
+*** 
+***
+*** @brief	以下是把相应命令加载到Y42多电机命令上的函数（Y42）
+***
+*** 
+***********************************************************
+***********************************************************
+***/
+/**********************************************************
+*** 触发动作命令
+**********************************************************/
+/**
+  * @brief    触发编码器校准 - 加载到多电机指令上
+  * @param    addr  ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_Trig_Encoder_Cal(uint8_t addr)
+{
+  uint8_t j = 0, cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x06;                       // 功能码
+  cmd[2] =  0x45;                       // 辅助码
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 4; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**
+  * @brief    重启电机（Y42） - 加载到多电机指令上
+  * @param    addr  ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_Reset_Motor(uint8_t addr)
+{
+  uint8_t j = 0, cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x08;                       // 功能码
+  cmd[2] =  0x97;                       // 辅助码
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 4; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**
+  * @brief    将当前位置清零 - 加载到多电机指令上
+  * @param    addr  ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_Reset_CurPos_To_Zero(uint8_t addr)
+{
+  uint8_t j = 0, cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x0A;                       // 功能码
+  cmd[2] =  0x6D;                       // 辅助码
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 4; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**
+  * @brief    解除堵转保护 - 加载到多电机指令上
+  * @param    addr  ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_Reset_Clog_Pro(uint8_t addr)
+{
+  uint8_t j = 0, cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x0E;                       // 功能码
+  cmd[2] =  0x52;                       // 辅助码
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 4; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**
+  * @brief    恢复出厂设置 - 加载到多电机指令上
+  * @param    addr  ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_Restore_Motor(uint8_t addr)
+{
+  uint8_t j = 0, cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x0F;                       // 功能码
+  cmd[2] =  0x5F;                       // 辅助码
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 4; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**********************************************************
+*** 运动控制命令
+**********************************************************/
+/**
+  * @brief    使能信号控制 - 加载到多电机指令上
+  * @param    addr  ：电机地址
+  * @param    state ：使能状态     ，true为使能电机，false为关闭电机
+  * @param    snF   ：多机同步标志 ，false为不启用，true为启用
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_En_Control(uint8_t addr, bool state, bool snF)
+{
+  uint8_t j = 0, cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0xF3;                       // 功能码
+  cmd[2] =  0xAB;                       // 辅助码
+  cmd[3] =  (uint8_t)state;             // 使能状态
+  cmd[4] =  snF;                        // 多机同步运动标志
+  cmd[5] =  0x6B;                       // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 6; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**
+  * @brief    速度模式 - 加载到多电机指令上
+  * @param    addr：电机地址
+  * @param    dir ：方向       ，0为CW，其余值为CCW
+  * @param    vel ：速度       ，范围0 - 5000RPM
+  * @param    acc ：加速度     ，范围0 - 255，注意：0是直接启动
+  * @param    snF ：多机同步标志，false为不启用，true为启用
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_Vel_Control(uint8_t addr, uint8_t dir, uint16_t vel, uint8_t acc, bool snF)
+{
+  uint8_t j = 0, cmd[16] = {0};
+
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0xF6;                       // 功能码
+  cmd[2] =  dir;                        // 方向
+  cmd[3] =  (uint8_t)(vel >> 8);        // 速度(RPM)高8位字节
+  cmd[4] =  (uint8_t)(vel >> 0);        // 速度(RPM)低8位字节
+  cmd[5] =  acc;                        // 加速度，注意：0是直接启动
+  cmd[6] =  snF;                        // 多机同步运动标志
+  cmd[7] =  0x6B;                       // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 8; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**
+  * @brief    位置模式 - 加载到多电机指令上
+  * @param    addr：电机地址
+  * @param    dir ：方向        ，0为CW，其余值为CCW
+  * @param    vel ：速度(RPM)   ，范围0 - 5000RPM
+  * @param    acc ：加速度      ，范围0 - 255，注意：0是直接启动
+  * @param    clk ：脉冲数      ，范围0- (2^32 - 1)个
+  * @param    raF ：运动标志，0为相对上一输入目标位置进行相对位置运动，1为绝对值运动，2相对当前电机实时位置进行相对位置运动
+  * @param    snF ：多机同步标志 ，false为不启用，true为启用
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_Pos_Control(uint8_t addr, uint8_t dir, uint16_t vel, uint8_t acc, uint32_t clk, uint8_t raF, bool snF)
+{
+  uint8_t j = 0, cmd[16] = {0};
+
+  // 装载命令
+  cmd[0]  =  addr;                      // 地址
+  cmd[1]  =  0xFD;                      // 功能码
+  cmd[2]  =  dir;                       // 方向
+  cmd[3]  =  (uint8_t)(vel >> 8);       // 速度(RPM)高8位字节
+  cmd[4]  =  (uint8_t)(vel >> 0);       // 速度(RPM)低8位字节 
+  cmd[5]  =  acc;                       // 加速度，注意：0是直接启动
+  cmd[6]  =  (uint8_t)(clk >> 24);      // 脉冲数(bit24 - bit31)
+  cmd[7]  =  (uint8_t)(clk >> 16);      // 脉冲数(bit16 - bit23)
+  cmd[8]  =  (uint8_t)(clk >> 8);       // 脉冲数(bit8  - bit15)
+  cmd[9]  =  (uint8_t)(clk >> 0);       // 脉冲数(bit0  - bit7 )
+  cmd[10] =  raF;                       // 相位/绝对标志，false为相对运动，true为绝对值运动
+  cmd[11] =  snF;                       // 多机同步运动标志，false为不启用，true为启用
+  cmd[12] =  0x6B;                      // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 13; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**
+  * @brief    设置快速位置模式的运动参数
+  * @param    addr：电机地址
+  * @param    vel ：速度(RPM)   ，范围0 - 5000RPM
+  * @param    acc ：加速度      ，范围0 - 255，注意：0是直接启动
+  * @param    raF ：运动标志，0为相对上一输入目标位置进行相对位置运动，1为绝对值运动，2相对当前电机实时位置进行相对位置运动
+  * @param    snF ：多机同步标志 ，false为不启用，true为启用
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_Set_QPos_Params(uint8_t addr, uint16_t vel, uint8_t acc, uint8_t raF, bool snF)
+{
+  uint8_t j = 0, cmd[16] = {0};
+
+  // 装载命令
+  cmd[0]  =  addr;                      // 地址
+  cmd[1]  =  0xF1;                      // 功能码
+  cmd[2]  =  (uint8_t)(vel >> 8);       // 速度(RPM)高8位字节
+  cmd[3]  =  (uint8_t)(vel >> 0);       // 速度(RPM)低8位字节 
+  cmd[4]  =  acc;                       // 加速度，注意：0是直接启动
+  cmd[5] =  raF;                        // 相位/绝对标志，false为相对运动，true为绝对值运动
+  cmd[6] =  snF;                        // 多机同步运动标志，false为不启用，true为启用
+  cmd[7] =  0x6B;                       // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 8; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**
+  * @brief    快速位置模式
+  * @param    addr：电机地址
+  * @param    clk ：脉冲数（带符号），默认16细分下+3200个脉冲电机转一圈，给-3200就反方向转一圈
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_QPos_Control(uint8_t addr, int32_t clk)
+{
+  uint8_t j = 0, cmd[16] = {0};
+
+  // 装载命令
+  cmd[0]  =  addr;                      // 地址
+  cmd[1]  =  0xFC;                      // 功能码
+  cmd[2]  =  (uint8_t)(clk >> 24);      // 脉冲数(bit24 - bit31)
+  cmd[3]  =  (uint8_t)(clk >> 16);      // 脉冲数(bit16 - bit23)
+  cmd[4]  =  (uint8_t)(clk >> 8);       // 脉冲数(bit8  - bit15)
+  cmd[5]  =  (uint8_t)(clk >> 0);       // 脉冲数(bit0  - bit7 )
+  cmd[6] =  0x6B;                       // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 7; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**
+  * @brief    立即停止 - 加载到多电机指令上
+  * @param    addr  ：电机地址
+  * @param    snF   ：多机同步标志，false为不启用，true为启用
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_Stop_Now(uint8_t addr, bool snF)
+{
+  uint8_t j = 0, cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0xFE;                       // 功能码
+  cmd[2] =  0x98;                       // 辅助码
+  cmd[3] =  snF;                        // 多机同步运动标志
+  cmd[4] =  0x6B;                       // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 5; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**
+  * @brief    多机同步运动 - 加载到多电机指令上
+  * @param    addr  ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_Synchronous_motion(uint8_t addr)
+{
+  uint8_t j = 0, cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0xFF;                       // 功能码
+  cmd[2] =  0x66;                       // 辅助码
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 4; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**********************************************************
+*** 原点回零命令
+**********************************************************/
+/**
+  * @brief    设置单圈回零的零点位置 - 加载到多电机指令上
+  * @param    addr  ：电机地址
+  * @param    svF   ：是否存储标志，false为不存储，true为存储
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_Origin_Set_O(uint8_t addr, bool svF)
+{
+  uint8_t j = 0, cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x93;                       // 功能码
+  cmd[2] =  0x88;                       // 辅助码
+  cmd[3] =  svF;                        // 是否存储标志，false为不存储，true为存储
+  cmd[4] =  0x6B;                       // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 5; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**
+  * @brief    触发回零 - 加载到多电机指令上
+  * @param    addr   ：电机地址
+  * @param    o_mode ：回零模式，0为单圈就近回零，1为单圈方向回零，2为多圈无限位碰撞回零，3为多圈有限位开关回零
+  * @param    snF   ：多机同步标志，false为不启用，true为启用
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_Origin_Trigger_Return(uint8_t addr, uint8_t o_mode, bool snF)
+{
+  uint8_t j = 0, cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x9A;                       // 功能码
+  cmd[2] =  o_mode;                     // 回零模式，0为单圈就近回零，1为单圈方向回零，2为多圈无限位碰撞回零，3为多圈有限位开关回零
+  cmd[3] =  snF;                        // 多机同步运动标志，false为不启用，true为启用
+  cmd[4] =  0x6B;                       // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 5; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**
+  * @brief    强制中断并退出回零 - 加载到多电机指令上
+  * @param    addr  ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_Origin_Interrupt(uint8_t addr)
+{
+  uint8_t j = 0, cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x9C;                       // 功能码
+  cmd[2] =  0x48;                       // 辅助码
+  cmd[3] =  0x6B;                       // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 4; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**
+  * @brief    修改回零参数 - 加载到多电机指令上
+  * @param    addr  ：电机地址
+  * @param    svF   ：是否存储标志，false为不存储，true为存储
+  * @param    o_mode ：回零模式，0为单圈就近回零，1为单圈方向回零，2为多圈无限位碰撞回零，3为多圈有限位开关回零
+  * @param    o_dir  ：回零方向，0为CW，其余值为CCW
+  * @param    o_vel  ：回零速度，单位：RPM（转/分钟）
+  * @param    o_tm   ：回零超时时间，单位：毫秒
+  * @param    sl_vel ：无限位碰撞回零检测转速，单位：RPM（转/分钟）
+  * @param    sl_ma  ：无限位碰撞回零检测电流，单位：Ma（毫安）
+  * @param    sl_ms  ：无限位碰撞回零检测时间，单位：Ms（毫秒）
+  * @param    potF   ：上电自动触发回零，false为不使能，true为使能
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_Origin_Modify_Params(uint8_t addr, bool svF, uint8_t o_mode, uint8_t o_dir, uint16_t o_vel, uint32_t o_tm, uint16_t sl_vel, uint16_t sl_ma, uint16_t sl_ms, bool potF)
+{
+  uint8_t j = 0, cmd[32] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x4C;                       // 功能码
+  cmd[2] =  0xAE;                       // 辅助码
+  cmd[3] =  svF;                        // 是否存储标志，false为不存储，true为存储
+  cmd[4] =  o_mode;                     // 回零模式，0为单圈就近回零，1为单圈方向回零，2为多圈无限位碰撞回零，3为多圈有限位开关回零
+  cmd[5] =  o_dir;                      // 回零方向
+  cmd[6]  =  (uint8_t)(o_vel >> 8);     // 回零速度(RPM)高8位字节
+  cmd[7]  =  (uint8_t)(o_vel >> 0);     // 回零速度(RPM)低8位字节 
+  cmd[8]  =  (uint8_t)(o_tm >> 24);     // 回零超时时间(bit24 - bit31)
+  cmd[9]  =  (uint8_t)(o_tm >> 16);     // 回零超时时间(bit16 - bit23)
+  cmd[10] =  (uint8_t)(o_tm >> 8);      // 回零超时时间(bit8  - bit15)
+  cmd[11] =  (uint8_t)(o_tm >> 0);      // 回零超时时间(bit0  - bit7 )
+  cmd[12] =  (uint8_t)(sl_vel >> 8);    // 无限位碰撞回零检测转速(RPM)高8位字节
+  cmd[13] =  (uint8_t)(sl_vel >> 0);    // 无限位碰撞回零检测转速(RPM)低8位字节 
+  cmd[14] =  (uint8_t)(sl_ma >> 8);     // 无限位碰撞回零检测电流(Ma)高8位字节
+  cmd[15] =  (uint8_t)(sl_ma >> 0);     // 无限位碰撞回零检测电流(Ma)低8位字节 
+  cmd[16] =  (uint8_t)(sl_ms >> 8);     // 无限位碰撞回零检测时间(Ms)高8位字节
+  cmd[17] =  (uint8_t)(sl_ms >> 0);     // 无限位碰撞回零检测时间(Ms)低8位字节
+  cmd[18] =  potF;                      // 上电自动触发回零，false为不使能，true为使能
+  cmd[19] =  0x6B;                      // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 20; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**
+  * @brief    读取碰撞回零返回角度（X42S/Y42） - 加载到多电机指令上
+  * @param    addr     ：电机地址
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void X_V2_MMCL_Origin_Read_SL_RP(uint8_t addr)
+{
+  uint8_t j = 0; __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0] =  addr;                       // 地址
+  cmd[1] =  0x3F;                       // 功能码
+  cmd[2] =  0x6B;                       // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 3; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**
+  * @brief    修改碰撞回零返回角度（X42S/Y42） - 加载到多电机指令上
+  * @param    addr     ：电机地址
+  * @param    svF      ：是否存储标志，false为不存储，true为存储
+  * @param    sl_rp 	 ：碰撞回零返回角度，单位0.1°，即给40，就是4.0°
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void X_V2_MMCL_Origin_Modify_SL_RP(uint8_t addr, bool svF, uint16_t sl_rp)
+{
+  uint8_t j = 0; __IO static uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[0]  =  addr;                      // 地址
+  cmd[1]  =  0x5C;                      // 功能码
+  cmd[2]  =  0xAC;                      // 辅助码
+  cmd[3]  =  svF;                       // 是否存储标志，false为不存储，true为存储
+  cmd[4]  =  (uint8_t)(sl_rp >> 8);			// 碰撞回零返回角度，单位0.1°
+	cmd[5]  =  (uint8_t)(sl_rp >> 0);
+  cmd[6]  =  0x6B;                      // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < 7; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**********************************************************
+*** 读取系统参数命令
+**********************************************************/
+/**********************************************************
+*** 读取系统参数命令
+**********************************************************/
+/**
+  * @brief    定时返回信息命令（Y42）
+  * @param    addr  	：电机地址
+  * @param    s     	：系统参数类型
+	* @param    time_ms ：定时时间
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_Auto_Return_Sys_Params_Timed(uint8_t addr, SysParams_t s, uint16_t time_ms)
+{
+  uint8_t i = 0, j = 0; uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[i] = addr; ++i;                   // 地址
+
+  cmd[i] = 0x11; ++i;                   // 功能码
+
+  cmd[i] = 0x18; ++i;                   // 辅助码
+
+  switch(s)                             // 信息功能码
+  {
+    case S_VBUS : cmd[i] = 0x24; ++i; break;	// 读取总线电压
+		case S_CBUS : cmd[i] = 0x26; ++i; break;	// 读取总线电流
+    case S_CPHA : cmd[i] = 0x27; ++i; break;	// 读取相电流
+		case S_ENCO : cmd[i] = 0x29; ++i; break;	// 读取编码器原始值
+		case S_CLKC : cmd[i] = 0x30; ++i; break;	// 读取实时脉冲数
+    case S_ENCL : cmd[i] = 0x31; ++i; break;	// 读取经过线性化校准后的编码器值
+		case S_CLKI : cmd[i] = 0x32; ++i; break;	// 读取输入脉冲数
+    case S_TPOS : cmd[i] = 0x33; ++i; break;	// 读取电机目标位置
+    case S_SPOS : cmd[i] = 0x34; ++i; break;	// 读取电机实时设定的目标位置
+		case S_VEL  : cmd[i] = 0x35; ++i; break;	// 读取电机实时转速
+    case S_CPOS : cmd[i] = 0x36; ++i; break;	// 读取电机实时位置
+    case S_PERR : cmd[i] = 0x37; ++i; break;	// 读取电机位置误差
+		case S_VBAT : cmd[i] = 0x38; ++i; break;	// 读取多圈编码器电池电压（Y42）
+		case S_TEMP : cmd[i] = 0x39; ++i; break;	// 读取电机实时温度（Y42）
+    case S_FLAG : cmd[i] = 0x3A; ++i; break;	// 读取电机状态标志位
+    case S_OFLAG: cmd[i] = 0x3B; ++i; break;	// 读取回零状态标志位
+		case S_OAF  : cmd[i] = 0x3C; ++i; break;	// 读取电机状态标志位 + 回零状态标志位（Y42）
+		case S_PIN  : cmd[i] = 0x3D; ++i; break;	// 读取引脚状态（Y42）
+    default: break;
+  }
+	
+	cmd[i] = (uint8_t)(time_ms >> 8);  ++i;	// 定时时间
+	cmd[i] = (uint8_t)(time_ms >> 0);  ++i;
+
+  cmd[i] = 0x6B; ++i;                   	// 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < i; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**
+  * @brief    读取系统参数 - 加载到多电机指令上
+  * @param    addr  ：电机地址
+  * @param    s     ：系统参数类型
+  * @retval   地址 + 功能码 + 命令状态 + 校验字节
+  */
+void Emm_V5_MMCL_Read_Sys_Params(uint8_t addr, SysParams_t s)
+{
+  uint8_t i = 0, j = 0; uint8_t cmd[16] = {0};
+  
+  // 装载命令
+  cmd[i] = addr; ++i;                   // 地址
+
+  switch(s)                             // 功能码
+  {
+    case S_VBUS : cmd[i] = 0x24; ++i; break;	// 读取总线电压
+		case S_CBUS : cmd[i] = 0x26; ++i; break;	// 读取总线电流
+    case S_CPHA : cmd[i] = 0x27; ++i; break;	// 读取相电流
+		case S_ENCO : cmd[i] = 0x29; ++i; break;	// 读取编码器原始值
+		case S_CLKC : cmd[i] = 0x30; ++i; break;	// 读取实时脉冲数
+    case S_ENCL : cmd[i] = 0x31; ++i; break;	// 读取经过线性化校准后的编码器值
+		case S_CLKI : cmd[i] = 0x32; ++i; break;	// 读取输入脉冲数
+    case S_TPOS : cmd[i] = 0x33; ++i; break;	// 读取电机目标位置
+    case S_SPOS : cmd[i] = 0x34; ++i; break;	// 读取电机实时设定的目标位置
+		case S_VEL  : cmd[i] = 0x35; ++i; break;	// 读取电机实时转速
+    case S_CPOS : cmd[i] = 0x36; ++i; break;	// 读取电机实时位置
+    case S_PERR : cmd[i] = 0x37; ++i; break;	// 读取电机位置误差
+		case S_VBAT : cmd[i] = 0x38; ++i; break;	// 读取多圈编码器电池电压（Y42）
+		case S_TEMP : cmd[i] = 0x39; ++i; break;	// 读取电机实时温度（Y42）
+    case S_FLAG : cmd[i] = 0x3A; ++i; break;	// 读取电机状态标志位
+    case S_OFLAG: cmd[i] = 0x3B; ++i; break;	// 读取回零状态标志位
+		case S_OAF  : cmd[i] = 0x3C; ++i; break;	// 读取电机状态标志位 + 回零状态标志位（Y42）
+		case S_PIN  : cmd[i] = 0x3D; ++i; break;	// 读取引脚状态（Y42）
+    default: break;
+  }
+
+  cmd[i] = 0x6B; ++i;                   // 校验字节
+  
+  // 加载当前命令到多电机命令中
+  for(j=0; j < i; j++) { MMCL_cmd[MMCL_count] = cmd[j]; ++MMCL_count; }
+}
+
+/**********************************************************
+*** 读写驱动参数命令
+**********************************************************/

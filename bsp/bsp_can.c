@@ -29,12 +29,28 @@ static bsp_can_rx_cb_t s_cb;  /* 收到报文后的回调，谁想收 CAN 谁注
 
 void BspCan_Init(void)
 {
+    CAN_FilterTypeDef f;
+
     /* 队列长度 32：任务每 20ms 轮询一次，32 条足够缓冲突发的一串报文 */
     s_q = xQueueCreate(32, sizeof(can_item_t));
 
+    /* ★★ 配置接收过滤器：接受所有报文（mask=0 表示所有位都不关心）。
+     * STM32 的 CAN 过滤器不配的话，默认一个报文都不收，
+     * 症状就是「发得出去、收不到」→ enc_mask 恒为 0、电机判离线。 */
+    f.FilterBank = 0;
+    f.FilterMode = CAN_FILTERMODE_IDMASK;
+    f.FilterScale = CAN_FILTERSCALE_32BIT;
+    f.FilterIdHigh = 0x0000;
+    f.FilterIdLow = 0x0000;
+    f.FilterMaskIdHigh = 0x0000;
+    f.FilterMaskIdLow = 0x0000;
+    f.FilterFIFOAssignment = CAN_RX_FIFO0;
+    f.FilterActivation = ENABLE;
+    f.SlaveStartFilterBank = 14;
+    (void)HAL_CAN_ConfigFilter(&hcan1, &f);
+
     /* 启动 CAN，并打开 FIFO0 的"有报文"中断。
-     * ★必须 ActivateNotification，否则 CAN 收到报文也不进中断，
-     *   典型症状是"发得出去、收不到"。 */
+     * ★必须 ActivateNotification，否则 CAN 收到报文也不进中断。 */
     (void)HAL_CAN_Start(&hcan1);
     (void)HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING);
 }
@@ -60,16 +76,19 @@ uint8_t BspCan_SendExt(uint32_t ext_id, const uint8_t *data, uint8_t len)
     tx.DLC   = len;             /* 数据长度 0..8 */
     tx.TransmitGlobalTime = DISABLE;
 
-    /* 往硬件邮箱塞报文；邮箱满（上一帧还没发完）就等，最多 1ms */
+    /* 往硬件邮箱塞报文；邮箱满就等，最多 5ms。
+     * ★原来只给 1ms：500kbps 下一帧约 0.25ms，Emm_Poll 一次连发 4 条位置查询，
+     *   加上使能/调速帧，3 个邮箱很容易在 1ms 内排不空，超时的帧直接被丢掉，
+     *   对应电机就收不到查询、不回包、被判离线。放宽到 5ms 给总线排队余量。 */
     t0 = HAL_GetTick();
     while (HAL_CAN_AddTxMessage(&hcan1, &tx, (uint8_t *)data, &mailbox) != HAL_OK) {
-        if ((HAL_GetTick() - t0) > 1U) return 1U;   /* 超时：邮箱一直满，放弃 */
+        if ((HAL_GetTick() - t0) > 5U) return 1U;   /* 超时：邮箱一直满，放弃 */
     }
     return 0U;
 }
 
 /**
- * 接收中断里调用：从 FIFO0 取一条报文，塞进队列。
+ * 接收中断里调用：把 FIFO0 里积压的报文全部取出塞进队列。
  * ★注意：本函数必须由 HAL_CAN_RxFifo0MsgPendingCallback() 调用（中断上下文），
  *   否则 CAN 收到了报文也不会进队列、上层永远收不到。
  */
@@ -80,16 +99,23 @@ void BspCan_OnRxIsr(void)
     BaseType_t woken = pdFALSE;
 
     if (s_q == 0) return;                        /* 还没初始化就进中断，直接丢 */
-    memset(&it, 0, sizeof(it));
 
-    /* 从 FIFO0 取一条报文；取失败（实际没报文）就返回 */
-    if (HAL_CAN_GetRxMessage(&hcan1, CAN_RX_FIFO0, &rx, it.data) != HAL_OK) return;
+    /* ★★★ 必须一次把 FIFO0 取干净 ★★★
+     * 原实现每次中断只取 1 条就返回。四台电机的 0x36 位置回包是连着来的，
+     * FIFO 里经常同时堆着几条；只取 1 条剩下几条要等硬件再触发中断，
+     * 一旦中断没及时进来，落后的那几台就会超过 Emm_Poll 的 200ms 在线窗口，
+     * 被判成掉线 → enc_mask 缺位 → Chassis 全停。这正是「固定某两台不转」的典型成因。 */
+    for (;;) {
+        memset(&it, 0, sizeof(it));                            /* ★先清零，再收数据（顺序不能反） */
+        if (HAL_CAN_GetRxMessage(&hcan1, CAN_RX_FIFO0, &rx, it.data) != HAL_OK) break;
 
-    it.id  = (rx.IDE == CAN_ID_EXT) ? rx.ExtId : rx.StdId;  /* 统一存 id，不再区分标准/扩展 */
-    it.len = (uint8_t)rx.DLC;
+        it.id  = (rx.IDE == CAN_ID_EXT) ? rx.ExtId : rx.StdId;  /* 统一存 id，不再区分标准/扩展 */
+        it.len = (uint8_t)rx.DLC;
 
-    /* ★中断里只能用 xQueueSendFromISR，不能用 xQueueSend（会卡死/断言） */
-    (void)xQueueSendFromISR(s_q, &it, &woken);
+        /* 中断里只能用 xQueueSendFromISR，不能用 xQueueSend（会卡死/断言） */
+        (void)xQueueSendFromISR(s_q, &it, &woken);
+    }
+
     portYIELD_FROM_ISR(woken);   /* 若有更高优先级任务被唤醒，立刻切过去 */
 }
 

@@ -30,7 +30,7 @@
 #include <string.h>        /* memcpy */
 #include "cmsis_os.h"
 #include "bsp_can.h"
-#include "emm_v5.h"
+#include "emm_v5_wrap.h"
 #include "odom.h"
 #include "chassis.h"     /* 底盘运动控制：航点 → 四轮转速 */
 #include "screen.h"
@@ -38,7 +38,7 @@
 /* 心跳周期。正式值 500ms：配合断链阈值，连丢 3 个心跳（1.5s）才判断开。
  * 太快浪费带宽，太慢则上位机要很久才发现车已经死了。
  * ★调试期临时放大到 4000，方便在串口助手里看清 ACK；比赛前必须改回 500。 */
-#define HB_MS   4000U
+#define HB_MS 5000U
 
 /* 发送序号：每发一帧 +1，用来配对和排查丢帧。
  * 16 位，回绕一次要 65536 帧，比赛期间不会回绕。 */
@@ -94,6 +94,12 @@ static uint32_t s_pose_cnt;          /* 累计发了几帧，调试用 */
 
 /* 前向声明：send_frame 定义在文件下方，send_pose 要先用到它 */
 static void send_frame(uint8_t type, const uint8_t *pl, uint16_t len);
+
+#if (SQUARE_TEST == 0U)
+/* ★临时测试：上电后直接给电机转速，验证 CAN（测完删掉） */
+static uint8_t  s_motor_test_done;   /* 0=还没发，1=已发过 */
+static uint32_t s_motor_test_t0;     /* 上电时刻 */
+#endif
 
 /* 0x80位姿上报,20Hz */
 #if (POSE_ENABLE != 0)
@@ -457,6 +463,16 @@ void LinkTest_Init(void)
     Odom_Init();
     Chassis_Init();                 /* ★四台电机全部使能（原来只使能了 1 号） */
     Chassis_SetEventCallback(chassis_report);
+
+#if (SQUARE_TEST != 0U)
+    /* 写死测试：上电就把四个角压进航点队列，直接进入 RUN，不等串口命令 */
+    (void)Nav_PushStage(0U, s_square_pts,
+                        (uint8_t)(sizeof(s_square_pts) / sizeof(s_square_pts[0])));
+    s_cur_stage   = 0U;
+    s_last_stage  = 0U;
+    s_last_wp     = 4U;
+    s_mission     = MISSION_RUN;
+#endif
 }
 
 /**
@@ -470,15 +486,42 @@ void LinkTest_Step(void)
     uint32_t now = HAL_GetTick();
     uint8_t  b;
 
-    /* 心跳载荷 5 字节（【调试期】临时改成带计数，方便在串口助手里直接看接收状态）：
-     *   hb[0] = evt = 0        → 心跳标志，和原来一致
-     *   hb[1] = 收到的原始字节数（Uart1_RxTotal 的低字节，256 回绕）
-     *   hb[2] = 校验通过的帧数（Frame_OkCount 的低字节）
-     *   hb[3] = 校验失败的帧数（Frame_BadCount 的低字节）
-     *   hb[4] = 接收错误次数（Uart1_ErrTotal 的低字节，ORE/FE/NE）
-     * 上位机侧如果是按固定 4 字节解析的，注意这里长度变成了 5，帧里的 len 字段会跟着变。
-     * 定位完把 hb[1..4] 恢复成 0、长度改回 4 即可。 */
-    uint8_t  hb[9];   
+    /* 心跳载荷 10 字节：
+     *   hb[0] = evt = 0        → 心跳标志
+     *   hb[1] = 收到的原始字节数（Uart1_RxTotal 低字节，256 回绕）
+     *   hb[2] = 校验通过的帧数（Frame_OkCount 低字节）
+     *   hb[3] = 校验失败的帧数（Frame_BadCount 低字节）
+     *   hb[4] = 接收错误次数（Uart1_ErrTotal 低字节，ORE/FE/NE）
+     *   hb[5] = 任务状态   hb[6] = 航点队列长度
+     *   hb[7] = 最近段号   hb[8] = 最近航点数
+     *   hb[9] = 电机在线位图，0x0F = 四台全在线 */
+    uint8_t  hb[10];
+
+    /* ★临时电机测试（测完删掉）：上电 500ms 起、连续 2 秒、四台各 100rpm。
+     *
+     * ★★必须一拍只发一台★★：STM32F407 CAN 只有 3 个发送邮箱，
+     * 原来在 for 里一口气发 4 条使能 + 4 条转速，尾部两台的命令会被
+     * BspCan_SendExt 超时丢掉，表现为"只有两台转"。四台 80ms 轮一圈，
+     * 且 Chassis_Init() 已使能全部电机，不需要再逐台发使能帧。
+     * 2 秒后用广播一条停全部，避免留着旧转速。 */
+    if (s_motor_test_done == 0U) {
+        if (s_motor_test_t0 == 0U) {
+            s_motor_test_t0 = now;
+        }
+        if ((now - s_motor_test_t0) >= 500U &&
+            (now - s_motor_test_t0) <  2500U) {
+            static uint8_t s_test_idx = 0U;
+            /* 右前(1)、右后(3)镜像安装，符号要和 chassis.c 的 s_invert 一致 */
+            static const int16_t s_test_dir[EMM_COUNT] = { -100, 100, -100, 100 };
+            (void)Emm_SetSpeed(s_test_idx, s_test_dir[s_test_idx]);
+            s_test_idx = (uint8_t)((s_test_idx + 1U) % EMM_COUNT);
+        } else if ((now - s_motor_test_t0) >= 2500U) {
+            (void)Emm_AllStop();               /* 广播：四台一起停 */
+            s_motor_test_done = 1U;
+        }
+    }
+
+
     Emm_Poll(now);              /* 每 20ms 向四台电机要一次位置 */
     BspCan_Poll();              /* 把收到的 CAN 回包派发给 emm_v5 解析 */
     Odom_Update();              /* ★里程计：用最新的编码器值更新 x/y/yaw */
@@ -488,6 +531,18 @@ void LinkTest_Step(void)
     } else {
         Chassis_Stop();
     }
+
+#if (SQUARE_TEST != 0U)
+    /* 不接上位机：每拍刷新"上位机还活着"的时间，避免 60s 后被误判断链 */
+    s_last_pi_ms = now;
+
+    /* 四个角都走完：Chassis_Update 在队列空时已经停了，这里只报一次 DONE */
+    if ((s_mission == MISSION_RUN) && Nav_Empty()) {
+        s_mission = MISSION_DONE;
+        chassis_report(EVT_DONE, 0U, 0U);
+    }
+#endif
+
     Screen_Poll();              /* 串口屏：把缓冲里的指令往外推（非阻塞） */
     /* ① 收帧 */
     while (Uart1_Read(&b, 1) == 1) {
@@ -525,12 +580,15 @@ void LinkTest_Step(void)
         s_stable_sent = 0U;
     }
 
+#if (SQUARE_TEST == 0U)   /* 写死测试没有上位机，断链检测必须关掉 */
     /* ④ 断链检测：只在"车在跑"时检查
      *    > 300ms：告警（TODO：等有屏幕后闪灯；现在先不打扰上位机）
-     *    > 1500ms：停车 + 置故障，等上位机回来说 RESUME 才继续 */
+     *    > 1500ms：停车 + 置故障，等上位机回来说 RESUME 才继续
+     * ★调试期临时把 1500 放大到 60000（60 秒）：手动串口助手发命令有间隔，
+     *   否则会误触发断链。比赛前（上位机每 500ms 发心跳）必须改回 1500。 */
     if (s_mission == MISSION_RUN) {
         uint32_t age = now - s_last_pi_ms;
-        if (age > 1500U) {
+        if (age > 60000U) {
             s_mission     = MISSION_HOLD;
             s_fault      |= FAULT_LINK_LOST;
             s_need_stable = 1U;                /* 停车了，通知 Pi 我停稳了 */
@@ -541,6 +599,7 @@ void LinkTest_Step(void)
             Screen_SetHint("");                /* 链路正常：清掉提示 */
         }
     }
+#endif  /* SQUARE_TEST == 0U */
 
     /* ⑤ 串口屏内容（内部有 dirty 判断，内容没变就不会真发） */
     switch (s_mission) {
@@ -567,6 +626,7 @@ void LinkTest_Step(void)
         hb[6] = (uint8_t)Nav_Count();            /* 队列里有几个点 */
         hb[7] = (s_last_stage > 0xFFU) ? 0xFFU : (uint8_t)s_last_stage;  /* 最近段号 */
         hb[8] = s_last_wp;                       /* 最近一帧的航点数 */
-        send_frame(MSG_EVENT, hb, 9U);   /* evt=0 即心跳 */
+        hb[9]  = (uint8_t)Emm_OnlineMask();       /* 电机在线位图：0x0F=四台全在线 */
+        send_frame(MSG_EVENT, hb, 10U);  /* evt=0 即心跳 */
     }
 }

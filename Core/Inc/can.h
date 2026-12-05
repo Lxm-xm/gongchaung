@@ -29,7 +29,7 @@ extern "C" {
 #include "main.h"
 
 /* USER CODE BEGIN Includes */
-
+#include <stdbool.h>   /* 官方 Emm_V5.h 用了 bool，但自己没包含 */
 /* USER CODE END Includes */
 
 extern CAN_HandleTypeDef hcan1;
@@ -41,6 +41,9 @@ extern CAN_HandleTypeDef hcan1;
 void MX_CAN1_Init(void);
 
 /* USER CODE BEGIN Prototypes */
+
+/* 官方 Emm_V5.c 内部所有命令都通过这个函数发 CAN（在 bsp/emm_v5_wrap.c 里实现） */
+void can_SendCmd(volatile uint8_t *cmd, uint8_t len);
 
 /* USER CODE END Prototypes */
 

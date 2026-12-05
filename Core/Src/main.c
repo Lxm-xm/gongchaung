@@ -21,7 +21,6 @@
 #include "cmsis_os.h"
 #include "can.h"
 #include "dma.h"
-#include "i2c.h"
 #include "tim.h"
 #include "usart.h"
 #include "gpio.h"
@@ -101,7 +100,6 @@ int main(void)
   MX_USART6_UART_Init();
   MX_CAN1_Init();
   MX_TIM2_Init();
-  MX_I2C1_Init();
   /* USER CODE BEGIN 2 */
   /* ── 这里该放什么 ────────────────────────────────────────────────────
    * 只放"必须在调度器启动前、必须在所有 MX_xxx_Init() 之后"的初始化。

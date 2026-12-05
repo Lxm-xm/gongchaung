@@ -46,7 +46,7 @@
  *   3) 确认走的方向对（往 x 正方向）、没有画龙，再逐步提高速度
  */
 #include "chassis.h"
-#include "emm_v5.h"
+#include "emm_v5_wrap.h"
 #include "odom.h"
 #include "nav.h"
 #include "frame.h"        /* EVT_xxx / FAULT_xxx */
@@ -93,8 +93,12 @@ static uint8_t          s_stopped;                 /* 1 = 已经发过停车指�
 static uint8_t          s_fault_sent;              /* 掉线故障只报一次 */
 
 /* ★方向修正表：某台电机装反了，就把对应位置 1。
- *   这样只改这张表，不用动下面的运动学公式（公式一改，横移和转向全乱）。 */
-static const uint8_t s_invert[EMM_COUNT] = { 0U, 0U, 0U, 0U };
+ *   这样只改这张表，不用动下面的运动学公式（公式一改，横移和转向全乱）。
+ *
+ *   实测：2、4 号（下标 1、3）是镜像安装，需要取反才能和 1/3 同向。
+ *   如果换车/换电机，重新做一次"架起来看四轮转向"的测试再改这里。 */
+static const uint8_t s_invert[EMM_COUNT] = { 0U, 1U, 0U, 1U };
+/*                                            LF  RF  LB  RB  */
 
 /* 视觉对位的临时目标（世界系） */
 static float    s_move_x;
@@ -207,6 +211,10 @@ void Chassis_Init(void)
         s_last_rpm[i] = 0;
         (void)Emm_Enable(i, true);          /* ★四台全部使能，缺一台车都走不直 */
     }
+
+    /* ★主动停一次：电机独立供电，可能还带着上次的转速命令。
+     * 只复位 MCU 不会复位电机，不主动停的话电机会继续按旧转速转。 */
+    (void)Emm_AllStop();
 }
 
 void Chassis_SetEventCallback(chassis_evt_cb_t cb)
