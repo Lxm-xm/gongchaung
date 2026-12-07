@@ -161,19 +161,21 @@ void Screen_Poll(void)
 }
 
 /**
- * @brief 串口发送完成回调（HAL 在中断里调）
+ * @brief 串口屏发送完成：清标志（由 usart.c 的统一回调转发进来）
  *
  * @note  ★这里只清标志，不调 kick()。
  *        如果在这里续发，就变成"中断里改 s_head/s_tail"，
  *        而任务里也在改它们 —— 两个上下文同时动同一对指针，
  *        必然偶发地丢数据或死循环。这类 bug 极难查，所以宁愿多等 20ms。
+ *
+ * @note  原来这里是 HAL_UART_TxCpltCallback()，但上下位机链路的 USART1
+ *        也要用同一个回调（非阻塞发送），两个定义会链接冲突。
+ *        现在统一由 usart.c 里那一个回调按 Instance 分发。
  */
-void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
+void Screen_OnTxCplt(void)
 {
-    if (huart->Instance == USART2) {    /* 只有屏幕的口才处理 */
-        s_busy = 0U;
-        s_done = 1U;
-    }
+    s_busy = 0U;
+    s_done = 1U;
 }
 
 /**

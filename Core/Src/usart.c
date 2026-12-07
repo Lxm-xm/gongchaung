@@ -22,6 +22,8 @@
 
 /* USER CODE BEGIN 0 */
 #include "uart1.h"
+#include "imu.h"        /* 陀螺仪（USART6）的字节入口，仅底盘内部使用 */
+#include "screen.h"     /* Screen_OnTxCplt：串口屏发送完成回调转发 */
 /* USER CODE END 0 */
 
 UART_HandleTypeDef huart1;
@@ -461,9 +463,29 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
    * 否则串口屏的数据会被当成上位机数据解析，帧全乱。 */
   if (huart->Instance == USART1) {
     Uart1_OnRxByteFromIsr();      /* USART1 = 串口屏 */
+  } else if (huart->Instance == USART6) {
+    Imu_OnRxByteFromIsr();        /* USART6 = HWT101 陀螺仪（仅底盘内部用） */
   }
   /* 以后串口屏(USART1)、陀螺仪(USART6)、调试口(USART3) 也走 IT 时，
    * 在这里加对应的 else if 分支即可。 */
+}
+
+/**
+  * @brief  发送完成回调（由 HAL 在中断上下文里调用）
+  *
+  * ── 为什么需要它 ─────────────────────────────────────────────────────
+  *   Uart1_Write() 已经改成**非阻塞**：只把数据塞进环形缓冲就返回，
+  *   真正的发送由 HAL_UART_Transmit_IT() 一截一截搬运。
+  *   一截发完必须在这里续上下一截，否则缓冲里剩下的数据永远发不出去
+  *   （现象：POS E 帧只发出一半，上位机 CRC 全错）。
+  */
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART1) {
+    Uart1_OnTxCplt();             /* 上下位机链路：接着发缓冲里剩下的 */
+  } else if (huart->Instance == USART2) {
+    Screen_OnTxCplt();            /* 串口屏：清忙标志 */
+  }
 }
 
 /**
@@ -487,6 +509,10 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
   if ((huart->Instance == USART1) &&
       ((huart->ErrorCode & HAL_UART_ERROR_ORE) != 0U)) {
     Uart1_OnRxError();            /* 清 ORE + 重新武装 USART1 接收 */
+  }
+  if ((huart->Instance == USART6) &&
+      ((huart->ErrorCode & HAL_UART_ERROR_ORE) != 0U)) {
+    Imu_OnRxError();              /* 陀螺仪口：不清 ORE 会永久收不到数据 */
   }
   /* FE/NE 这类错误 HAL 走的是"非阻断"路径，接收不会停，这里不用管；
    * 真要区别对待时，按 ErrorCode 的位再加分支即可。 */

@@ -38,15 +38,24 @@ void MX_CAN1_Init(void)
 
   /* USER CODE END CAN1_Init 1 */
   hcan1.Instance = CAN1;
-  hcan1.Init.Prescaler = 14;
+  /* ★以下 4 个位时序参数是手动改的（CubeMX 重新生成会覆盖，注意保留）：
+   *   42MHz / (6 × 14TQ) = 500kbps，采样点 (1+11)/14 = 85.7%
+   *   原来 P=14/BS1=4/BS2=1 只有 83.3% 采样点，BS2 仅 1TQ，
+   *   容错余量太小，线稍长或有点干扰就误码 → 丢帧 → 电机收不到命令。 */
+  hcan1.Init.Prescaler = 6;
   hcan1.Init.Mode = CAN_MODE_NORMAL;
-  hcan1.Init.SyncJumpWidth = CAN_SJW_1TQ;
-  hcan1.Init.TimeSeg1 = CAN_BS1_4TQ;
-  hcan1.Init.TimeSeg2 = CAN_BS2_1TQ;
+  hcan1.Init.SyncJumpWidth = CAN_SJW_2TQ;
+  hcan1.Init.TimeSeg1 = CAN_BS1_11TQ;
+  hcan1.Init.TimeSeg2 = CAN_BS2_2TQ;
   hcan1.Init.TimeTriggeredMode = DISABLE;
-  hcan1.Init.AutoBusOff = DISABLE;
+  /* ★AutoBusOff = ENABLE：总线错误累积到 Bus-Off 后自动恢复，
+   *   否则一旦 Bus-Off 就永久瘫痪，只能断电重启。 */
+  hcan1.Init.AutoBusOff = ENABLE;
   hcan1.Init.AutoWakeUp = DISABLE;
-  hcan1.Init.AutoRetransmission = DISABLE;
+  /* ★AutoRetransmission = ENABLE：帧发不出去（仲裁失败/无应答）时硬件自动重发。
+   *   这是 CAN 的标准配置；关掉的话丢一帧就是永久丢，
+   *   表现就是"某台电机收不到调速命令，停在旧转速"。 */
+  hcan1.Init.AutoRetransmission = ENABLE;
   hcan1.Init.ReceiveFifoLocked = DISABLE;
   hcan1.Init.TransmitFifoPriority = DISABLE;
   if (HAL_CAN_Init(&hcan1) != HAL_OK)

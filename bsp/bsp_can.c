@@ -25,7 +25,10 @@
 typedef struct { uint32_t id; uint8_t len; uint8_t data[8]; } can_item_t;
 
 static QueueHandle_t   s_q;   /* 收包队列：中断往里塞，任务往外取 */
-static bsp_can_rx_cb_t s_cb;  /* 收到报文后的回调，谁想收 CAN 谁注册 */
+static bsp_can_rx_cb_t s_cb;
+
+/* 诊断：发送失败次数（邮箱满/超时）。用来判断"是不是压根没发出去"。 */
+static uint32_t s_tx_fail;  /* 收到报文后的回调，谁想收 CAN 谁注册 */
 
 void BspCan_Init(void)
 {
@@ -82,7 +85,10 @@ uint8_t BspCan_SendExt(uint32_t ext_id, const uint8_t *data, uint8_t len)
      *   对应电机就收不到查询、不回包、被判离线。放宽到 5ms 给总线排队余量。 */
     t0 = HAL_GetTick();
     while (HAL_CAN_AddTxMessage(&hcan1, &tx, (uint8_t *)data, &mailbox) != HAL_OK) {
-        if ((HAL_GetTick() - t0) > 5U) return 1U;   /* 超时：邮箱一直满，放弃 */
+        if ((HAL_GetTick() - t0) > 5U) {
+            s_tx_fail++;
+            return 1U;                  /* 超时：邮箱一直满，放弃 */
+        }   /* 超时：邮箱一直满，放弃 */
     }
     return 0U;
 }
@@ -134,3 +140,20 @@ void BspCan_Poll(void)
 }
 
 void BspCan_SetRxCallback(bsp_can_rx_cb_t cb) { s_cb = cb; }
+
+/* ==================================================================
+ * 诊断接口：把"看不见的 CAN 问题"变成数字
+ * ==================================================================
+ * 为什么要它："车一顿一顿"可能是总线误码，也可能只是偶发丢包，
+ * 没有错误计数就只能靠猜。ESR 里 TEC/REC 是 CAN 控制器自己统计的
+ * 发送/接收错误次数，最能说明总线健康度。
+ */
+void BspCan_Diag(uint8_t *tec, uint8_t *rec, uint8_t *lec, uint32_t *tx_fail)
+{
+    uint32_t esr = CAN1->ESR;
+
+    if (tec != 0)     *tec     = (uint8_t)(esr & 0xFFU);         /* 发送错误计数 */
+    if (rec != 0)     *rec     = (uint8_t)((esr >> 8) & 0xFFU);  /* 接收错误计数 */
+    if (lec != 0)     *lec     = (uint8_t)((esr >> 4) & 0x07U);  /* 最近错误类型 */
+    if (tx_fail != 0) *tx_fail = s_tx_fail;
+}

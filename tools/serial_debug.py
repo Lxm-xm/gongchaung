@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 serial_debug.py —— 没有上位机时，用 PC 串口给下位机发指令、看位姿
@@ -49,6 +49,7 @@ MSG_VISION_ADJUST = 0x15
 MSG_POSE = 0x80
 MSG_EVENT = 0x81
 MSG_ACK = 0x82
+MSG_CAN_DIAG = 0x85
 
 CMD_START, CMD_PAUSE, CMD_RESUME, CMD_ABORT, CMD_CLEAR, CMD_HOLD = 1, 2, 3, 4, 5, 6
 
@@ -159,8 +160,13 @@ class App:
         self.fp = parser
         self.last_pose_print = 0.0
         self.last_pose = None
+        self.last_hb = None                  # 最近一帧心跳（t 命令用）
+        self.last_diag = None                # 最近一帧 CAN 诊断（t 命令用）
         self.lock = threading.Lock()
         self.hb_stop = threading.Event()
+        self.hb_count = 0                    # 已发心跳次数（判断心跳线程还活着）
+        self.watch = False                   # 实时刷屏开关（默认关，否则打字会被冲掉）
+        self.rx_stop = threading.Event()
 
     # ---- 发 ----
     def send(self, frame: bytes, note=""):
@@ -168,7 +174,7 @@ class App:
             self.ser.write(frame)
             self.ser.flush()
         print("  -> 已发送 %-14s %s" % (note, " ".join("%02X" % b for b in frame)))
-        self.drain(0.06)
+        # 应答由后台 rx_loop 打印，这里不用再 drain
 
     def heartbeat_loop(self, period=0.3):
         """后台每 300ms 发一次上位机心跳。
@@ -182,9 +188,32 @@ class App:
                 with self.lock:
                     self.ser.write(self.fb.build(MSG_HEARTBEAT))
                     self.ser.flush()
-            except Exception:
+                self.hb_count += 1
+            except Exception as e:
+                # ★不能默默退出：心跳一停，下位机 60 秒后就会判定断链进 HOLD，
+                #   到时候你会看到"车不动 + fault=0x...01"，却不知道是工具没发。
+                self.emit("  [!] 心跳线程异常停止：%s（下位机会在 60s 后判定断链）" % e)
                 return
             time.sleep(period)
+
+    def rx_loop(self):
+        """后台收帧线程。
+
+        为什么必须单独开线程：
+            主线程用 input() 等你敲命令，input() 会一直阻塞；
+            如果收数据也放主线程，POSE 只会在你敲回车的那一瞬间被处理，
+            屏幕上就"只刷一条"。所以收和输入必须分开。
+        """
+        while not self.rx_stop.is_set():
+            try:
+                n = self.ser.in_waiting
+                if n:
+                    for mtype, seq, payload in self.fp.feed(self.ser.read(n)):
+                        self.on_frame(mtype, seq, payload)
+                else:
+                    time.sleep(0.01)
+            except Exception:
+                return
 
     # ---- 收 ----
     def drain(self, seconds=0.0):
@@ -198,25 +227,60 @@ class App:
                 break
             time.sleep(0.01)
 
+    def emit(self, text):
+        """打印一行，并把 "> " 提示符重新画到底部。
+
+        为什么需要：主线程用 input("> ") 等你敲命令，提示符只打印一次；
+        后台接收线程一输出，提示符就被顶到上面滚走了，看起来"没有 > "。
+        所以每次输出后都重画一遍提示符。
+        """
+        sys.stdout.write("\r" + " " * 78 + "\r")    # 清掉当前行残留
+        sys.stdout.write(text + "\n")
+        sys.stdout.write("> ")
+        sys.stdout.flush()
+
     def on_frame(self, mtype, seq, payload):
         if mtype == MSG_POSE and len(payload) == 16:
             x, y, yaw, vx, vy, st, sg, enc, imu, flt = decode_pose(payload)
             self.last_pose = (x, y, yaw, st, sg, enc, imu, flt)
             now = time.time()
-            if now - self.last_pose_print >= 0.2:      # 5Hz 打印，别刷屏
+            # 下位机现在是 10Hz 发 POSE；w 打开时按 10Hz 显示，才看得清转动过程
+            if self.watch and (now - self.last_pose_print >= 0.1):
                 self.last_pose_print = now
-                print("  [POSE ] x=%6d y=%6d yaw=%7.1f  state=%-5s stage=%d enc=0x%X fault=0x%04X"
-                      % (x, y, yaw / 10.0, STATE_NAMES.get(st, str(st)), sg, enc, flt))
+                self.emit("  [POSE ] x=%6d y=%6d yaw=%7.1f  state=%-5s enc=0x%X imu=%d raw=%6d iyaw=%7.1f fault=0x%04X"
+                          % (x, y, yaw / 10.0, STATE_NAMES.get(st, str(st)), enc, imu, vx, vy / 10.0, flt))
+        elif mtype == MSG_EVENT and len(payload) >= 10 and payload[0] == 0:
+            # 心跳（v14 起）：rx16 / ok16 / state / nav / rxstate / rst / enc
+            rx16 = payload[1] | (payload[2] << 8)
+            ok16 = payload[3] | (payload[4] << 8)
+            self.last_hb = (rx16, ok16, payload[5], payload[6], payload[7], payload[8], payload[9])
+            if self.watch:
+                self.emit("  [心跳] rx=%5d ok=%5d | state=%d nav=%3d rxst=0x%02X rst=0x%02X enc=0x%X"
+                          % (rx16, ok16, payload[5], payload[6], payload[7], payload[8], payload[9]))
         elif mtype == MSG_EVENT and len(payload) >= 1:
             evt = payload[0]
             a1 = payload[1] if len(payload) > 1 else 0
             a2 = payload[2] if len(payload) > 2 else 0
-            print("  [EVENT] %-8s arg1=%d arg2=%d" % (EVT_NAMES.get(evt, "evt%d" % evt), a1, a2))
+            # 重要事件（到位/段完成/抓放/停稳/故障/完成）：永远打印
+            self.emit("  [EVENT] %-8s arg1=%d arg2=%d"
+                      % (EVT_NAMES.get(evt, "evt%d" % evt), a1, a2))
+        elif mtype == MSG_CAN_DIAG and len(payload) >= 8:
+            # TEC/REC/LEC/发送失败/四台回包计数
+            self.last_diag = tuple(payload[:8])
+            if self.watch:
+                lec_names = {0: "无", 1: "填充", 2: "格式", 3: "应答", 4: "位1", 5: "位0", 6: "CRC"}
+                self.emit("  [DIAG ] TEC=%-3d REC=%-3d LEC=%s 发送失败=%-3d | 回包 FL=%-3d FR=%-3d RL=%-3d RR=%-3d"
+                          % (payload[0], payload[1], lec_names.get(payload[3], payload[3]),
+                             payload[2], payload[4], payload[5], payload[6], payload[7]))
         elif mtype == MSG_ACK and len(payload) == 4:
             req_seq = payload[0] | (payload[1] << 8)
             t = payload[2]
             res = payload[3]
-            print("  [ACK  ] 命令=0x%02X 请求seq=%d 结果=%s" % (t, req_seq, ACK_NAMES.get(res, res)))
+            # 心跳(0x14)的 ACK 每秒两条，纯噪音，不打印
+            if t == MSG_HEARTBEAT:
+                return
+            self.emit("  [ACK  ] 命令=0x%02X 请求seq=%d 结果=%s"
+                      % (t, req_seq, ACK_NAMES.get(res, res)))
 
     # ---- 命令 ----
     def cmd_start(self):   self.send(self.fb.mission_cmd(CMD_START), "START")
@@ -240,6 +304,31 @@ class App:
                   % (x, y, yaw / 10.0, STATE_NAMES.get(st, st), enc, flt))
         else:
             print("  还没收到 POSE 帧（检查接线/波特率）")
+        print("  PC 心跳已发 %d 次（停了就说明心跳线程挂了）" % self.hb_count)
+        if self.last_hb:
+            rx, ok, st, nav, rxst, rst, enc = self.last_hb
+            print("  下位机: rx=%d(收字节) ok=%d(好帧) state=%d nav=%d(航点数) rxst=0x%02X rst=0x%02X enc=0x%X"
+                  % (rx, ok, st, nav, rxst, rst, enc))
+            if rxst == 0x20:
+                print("    rxst=0x20 → 接收已武装（READY）")
+            elif rxst == 0x22:
+                print("    rxst=0x22 → 正在收（BUSY_RX），正常")
+            else:
+                print("    rxst=0x%02X → 接收没武装好（固件问题）" % rxst)
+            if rx == 0:
+                print("    ★rx=0：一个字节都没收到 → 查 TX 接线（DAPLink TX → PA10）+ 共地")
+            names = []
+            for bit, name in ((0x01, "上电"), (0x02, "复位脚"), (0x04, "掉电BOR"),
+                              (0x08, "软件"), (0x10, "独立看门狗"), (0x20, "窗口看门狗"),
+                              (0x40, "低功耗")):
+                if rst & bit:
+                    names.append(name)
+            if rst == 0:
+                print("    rst=0x00（本次启动没读到复位原因）")
+            else:
+                print("    上次启动原因: %s" % " + ".join(names))
+        else:
+            print("  （还没收到心跳帧）")
 
 
 HELP = """
@@ -250,6 +339,7 @@ HELP = """
   m 段 点1 ； 段 点2 ...   多点下发，例： m 0 1 300 0 0 ； 0 1 600 0 0
   v DX DY                 视觉对位偏移（车体系，mm）
   t                       打印当前状态
+  w                       实时显示开/关（默认关，打字不会被打断）
   ?                       帮助
   q                       退出
 """
@@ -326,12 +416,16 @@ def main():
     app = App(ser, FrameBuilder(), FrameParser())
     hb = threading.Thread(target=app.heartbeat_loop, daemon=True)
     hb.start()
+    app_rx = threading.Thread(target=app.rx_loop, daemon=True)
+    app_rx.start()
     print("后台心跳已启动（每 300ms 一次，防止断链看门狗停车）")
 
     try:
         while True:
-            app.drain(0.05)                       # 持续收
-            line = input("> ").strip()
+            # 提示符自己画：input 不带参数，避免"后台输出 + input 各画一次"变成 > >。
+            sys.stdout.write("> ")
+            sys.stdout.flush()
+            line = input().strip()
             if not line:
                 continue
             parts = line.split()
@@ -375,18 +469,23 @@ def main():
                     app.cmd_move(int(parts[1]), int(parts[2]))
                 elif op == "t":
                     app.print_state()
+                elif op == "w":
+                    app.watch = not app.watch
+                    print("实时显示：%s" % ("开（POSE/心跳会持续打印，打字可能被冲掉）"
+                                          if app.watch else "关（只看命令结果和事件）"))
                 elif op == "?":
                     print(HELP)
                 else:
                     print("未知命令，输入 ? 看帮助")
             except (IndexError, ValueError) as e:
                 print("参数错误：%s" % e)
-            app.drain(0.15)
     except KeyboardInterrupt:
         print("\n中断")
     finally:
         try:
             app.hb_stop.set()      # 先停心跳，避免它在关闭后还写串口
+            app.rx_stop.set()      # 再停接收线程
+            time.sleep(0.05)
             app.cmd_abort()        # 退出前发一次 ABORT，安全
             print("已发送 ABORT（保险）")
         except Exception:

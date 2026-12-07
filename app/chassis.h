@@ -41,4 +41,12 @@ bool Chassis_IsStill(void);       /* 四个轮子的当前指令转速是否都�
  */
 void Chassis_MoveBy(int16_t dx_mm, int16_t dy_mm);
 
+/**
+ * @brief 读"上一次真正下发给某台电机的转速"（RPM）
+ * @param idx 0=左前 1=右前 2=左后 3=右后
+ * @note  调试用：能看到底盘到底有没有在发速度指令。
+ *        一直是 0 就说明问题在底盘逻辑，不是电机。
+ */
+int16_t Chassis_LastRpm(uint8_t idx);
+
 #endif /* CHASSIS_H */

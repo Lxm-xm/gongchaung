@@ -64,22 +64,26 @@
  */
 #include "odom.h"
 #include "emm_v5_wrap.h"
+#include "imu.h"        /* 陀螺仪：只用于替换 yaw 的来源，不参与通信 */
 #include <math.h>
 
 /* ── 标定参数（先给估算值，台阶 C/D 就是标定过程）── */
 
-/* 轮子转一圈车走多远：轮周长 = π × 直径。车轮直径 77mm → 241.9mm。
+/* 轮子转一圈车走多远：轮周长 = π × 直径 = 3.14159 × 80 = 251.3mm。
  * ★换轮子必须重算这里，否则所有位移都按比例错。 */
-#define MM_PER_REV      235.6f
+#define MM_PER_REV      251.3f
 
-/* 每毫米对应多少个编码器脉冲：一圈 65536 个脉冲 ÷ 一圈 235.6mm。
- * ★这个值就是"里程计的尺度"，它错 1%，走 10 米就偏 10cm。 */
-#define COUNTS_PER_MM   278.1f
+/* 每毫米对应多少个编码器脉冲：一圈 65536 个脉冲 ÷ 251.3mm = 260.8（几何值）。
+ * ★75mm 轮子时实测标定值是 288.5（比几何值 278.1 大 3.6%，那是轮子受压变形
+ *   + 打滑）。换 80mm 后同样比例继续成立：
+ *     288.5 × 75/80 = 270.5      （几何 260.8 × 1.036 = 270.2，一致）
+ * ★换完轮子必须重跑一次 g 1000 0 验证！ */
+#define COUNTS_PER_MM    275.9f
 
 /* L + W（半轴距 + 半轮距），转弯时算角速度用。
  * ★和 chassis.c 里的 HALF_DIAG_MM 必须完全相同，
  *   否则"算出来的角度"和"控制用的角度"不是同一套，车会越走越歪。 */
-#define HALF_DIAG_MM    202.3f
+#define HALF_DIAG_MM    202.7f
 
 #define DEG2RAD  0.017453292519943295f  /*把「度」乘上它 → 变「弧度*/
 #define RAD2DEG  57.29577951308232f     /*把「弧度」乘上它 → 变「度」*/
@@ -88,6 +92,13 @@ static float   s_x, s_y, s_yaw;  /*s_yaw车头朝向（度）*/
 
 /* 上一次读到的四轮累计脉冲，用来算"这一拍转了多少" */
 static int32_t s_last[EMM_COUNT];
+
+/* 1 = 这台的基准还没取到。
+ * ★为什么需要：Odom_Init() 在 Emm_Init() 之后立刻跑，那时候还没收到
+ *   任何位置回包，Emm_PosTotal() 是 0。如果这时就把 s_last 定为 0，
+ *   等第一帧真实位置到达，会被当成"位移"，车瞬间瞬移一大段。
+ *   所以要等这台电机真的回包了（在线位图置位）才取基准。 */
+static uint8_t s_first[EMM_COUNT];
 
 /**
  * @brief 初始化：清零位姿，并记住当前的编码器读数
@@ -106,7 +117,8 @@ void Odom_Init(void)
     s_yaw = 0.0f;
 
     for (i = 0U; i < EMM_COUNT; i++) {
-        s_last[i] = Emm_PosTotal(i);
+        s_last[i]  = Emm_PosTotal(i);   /* 先记下来（可能还是 0） */
+        s_first[i] = 1U;                /* 标记：等这台真正回包后要重新取基准 */
     }
 }
 
@@ -133,11 +145,26 @@ void Odom_Update(void)
     /* ═══ ① 四轮增量 → 毫米 ═══
      * delta 是两个"累计值"相减，所以不管中间转过多少圈都对
      * （解卷绕在 emm_v5.c 里已经做过了，这里拿到的是连续值）。 */
-    for (i = 0U; i < EMM_COUNT; i++) {
-        int32_t now   = Emm_PosTotal(i);
-        int32_t delta = now - s_last[i];        /* 这一拍转了多少脉冲 */
+    /* ★在线位图：只有"这台真的回包了"，它的位置才是可信的 */
+    const uint8_t online = Emm_OnlineMask();
 
-        s_last[i] = now;                        /* 记住，供下一拍用 */
+    for (i = 0U; i < EMM_COUNT; i++) {
+        int32_t pos   = Emm_PosTotal(i);
+        int32_t delta;
+
+        /* ★第一拍：等这台真的回包了再取基准，这一拍位移记 0。
+         *   否则会把"驱动里存着的旧位置"当成一次巨大的位移。 */
+        if (s_first[i] != 0U) {
+            if ((online & (uint8_t)(1U << i)) != 0U) {
+                s_last[i]  = pos;
+                s_first[i] = 0U;
+            }
+            d[i] = 0.0f;
+            continue;
+        }
+
+        delta = pos - s_last[i];                /* 这一拍转了多少脉冲 */
+        s_last[i] = pos;                        /* 记住，供下一拍用 */
         d[i] = (float)delta / COUNTS_PER_MM;    /* 换算成毫米 */
         if (s_pos_invert[i] != 0U) d[i] = -d[i];
     }
@@ -186,7 +213,15 @@ void Odom_Update(void)
      *   而 POSE 里 yaw 用 int16 存 0.1°（上限 ±3276.7°）→ 会溢出变负，
      *   上位机会看到车头"突然反向"。规整后永远安全。
      *   控制环里比较角度用的是差值的 norm180，所以规整不影响控制。 */
-    s_yaw += dyaw * RAD2DEG;
+    /* ── 航向来源：有陀螺仪就用它，没有就退回四轮差 ──
+     * 陀螺仪给绝对角度，不会累积误差；四轮差是积分出来的，会漂。
+     * 上电时车头方向 = odom 的 X 轴，陀螺仪也在这时归零，两者天然对齐。 */
+    if (Imu_Ok()) {
+        s_yaw = Imu_YawDeg();
+    } else {
+        s_yaw += dyaw * RAD2DEG;
+    }
+
     while (s_yaw >  180.0f) s_yaw -= 360.0f;
     while (s_yaw < -180.0f) s_yaw += 360.0f;
 }

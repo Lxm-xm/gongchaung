@@ -56,21 +56,59 @@
 /* ══════════════ 可调参数（都在这里，不用满文件找） ══════════════ */
 
 /* 机械参数：和 odom.c 保持一致！ */
-#define WHEEL_D_MM        75.0f      /* 轮子直径 */
-#define HALF_DIAG_MM      202.3f     /* L+W（半对角），转弯半径用 */
+#define WHEEL_D_MM        80.0f      /* 轮子直径 */
+#define HALF_DIAG_MM      202.7f     /* L+W（半对角），转弯半径用 */
 
 /* 速度限制 */
-#define VMAX_MMPS         400.0f     /* 平移最大速度 mm/s */
-#define WMAX_DPS          90.0f      /* 旋转最大角速度 °/s */
-#define RPM_MAX           120        /* 单轮最大转速，防止写错参数飙车 */
+#define VMAX_MMPS         600.0f     /* 平移最大速度 mm/s */
+#define WMAX_DPS          120.0f      /* 旋转最大角速度 °/s */
+#define RPM_MAX           140        /* 单轮最大转速，防止写错参数飙车 */
+
+/* 起步方式开关：
+ *   0 = 逐台立即执行（默认，抗丢帧：丢一帧只是晚一次更新）
+ *   1 = 同步触发（四轮起步完全对齐，但对丢帧零容忍，
+ *       某台漏收一帧就彻底不转）
+ *
+ * ★等 CAN 做扎实了（自动重传打开、终端电阻 60Ω、不再丢帧），
+ *   再改成 1 拿"起步对齐"的收益。 */
+#define CHASSIS_SYNC_START  0
+
+/* 调速命令发送策略：
+ *   RPM_SEND_DUP：转速变化小于这个值（rpm）就不发，减少总线占用
+ *   RPM_SEND_MAX：每 20ms 最多发几条调速命令（给位置查询留邮箱）
+ * ★CAN 只有 3 个发送邮箱。一次把 4 条调速 + 1 条查询全塞进去，
+ *   查询帧就容易被挤掉 → 电机被误判"掉线" → 车一顿一顿。 */
+#define RPM_SEND_DUP        3
+#define RPM_SEND_MAX        2U
+
+/* 原地转身门限：
+ *   位置进到 ARRIVE_MM 圈内、但朝向还差超过这个角度 → 只自转、不平移。
+ *   这样角上的动作是"走到点 → 停住 → 原地转头 → 再走"，
+ *   而不是"斜着一边走一边转"。
+ *   5° 是个折中：太小会在最后几度反复挪，太大转向不平顺。 */
+#define TURN_INPLACE_DEG    5.0f
+/* 转角前"完全停住"的时间（毫秒）。
+ * 0 = 不停顿，进圈直接开始原地转（动作连贯但看起来是"边走边转"）；
+ * 200 = 先彻底停死 200ms，再原地转（教科书式直角转弯，也更利于拍照/对位）。 */
+#define TURN_SETTLE_MS      100U        /* 0.2 秒：看得见停顿又不拖沓 */
 
 /* 控制增益（P 控制，先能走再谈调优） */
 #define KP_POS            2.0f       /* mm/s per mm：位置误差 100mm → 200mm/s */
-#define KP_YAW            4.0f       /* °/s   per °：角度误差 10°   → 40°/s  */
+#define KP_YAW            2.5f       /* °/s   per °：角度误差 10°   → 40°/s  */
+
+/* 航向环的 D 项（阻尼）：用"实测角速度"抑制过冲。
+ * 原理：车还在往目标方向转（角速度同向）时，提前减一点输出，
+ *       等它转到目标就不会冲过头再摆回来 —— 也就是消除"画龙/蛇行"。
+ *   0    = 纯 P（现在的行为，会有 ±6mm 蛇行）
+ *   0.5  = 推荐起点
+ *   1.0+ = 阻尼很强，转得慢但很稳
+ * ★实测角速度是从航向差分算出来的（模块只给角度，没有直接的角速度帧）。 */
+#define KD_YAW            0.5f
 
 /* 到位判定 */
-#define ARRIVE_MM         25.0f      /* 位置误差 < 25mm */
-#define ARRIVE_YAW_DEG     3.0f      /* 角度误差 < 3° */
+#define ARRIVE_MM         20.0f      /* 位置误差 < 25mm */
+#define ARRIVE_YAW_DEG     2.3f      /* 角度误差 < 1.0°（越准，起步方向越正；
+                                      * 但太小会在目标角附近反复微调、多花时间） */
 #define PASS_MM           60.0f      /* 擦过半径：中间点不需要停稳，进这个圈就换下一个点 */
 #define MOVE_ARRIVE_MM     8.0f      /* 视觉对位要求更准：8mm */
 #define MOVE_TIMEOUT_MS  3000U       /* 对位超过 3 秒判定失败 */
@@ -90,6 +128,19 @@ static chassis_mode_t   s_mode;
 static chassis_evt_cb_t s_evt;                     /* 事件回调（可为 0） */
 static int16_t          s_last_rpm[EMM_COUNT];     /* 上次下发的转速，用来去重 */
 static uint8_t          s_stopped;                 /* 1 = 已经发过停车指令 */
+static uint8_t          s_zero_cnt;                 /* 连续几拍"四轮目标都是 0"（急停迟滞用） */
+static uint8_t          s_offline_cnt;              /* 连续几拍"电机不全在线"（掉线迟滞用） */
+static uint8_t          s_send_cursor;              /* 调速命令轮转发送游标 */
+static uint8_t          s_turn_phase;               /* 转角状态机：0=行驶 1=停稳 2=原地转 */
+static uint32_t         s_turn_t0;                  /* 进入"停稳"的时刻 */
+static float            s_leg_yaw;                  /* 本段行走时保持的朝向（段起点朝向） */
+static uint8_t          s_leg_started;              /* 1 = 本段朝向已取样 */
+
+/* 航向角速度的实测值（由航向差分得到，给 D 项用） */
+static float            s_yaw_last;                 /* 上一拍的航向 */
+static uint32_t         s_yaw_t_ms;                 /* 上一拍的时刻 */
+static uint8_t          s_yaw_last_init;            /* 1 = 已有上一拍 */
+static float            s_yaw_rate_dps;             /* 实测角速度 °/s */
 static uint8_t          s_fault_sent;              /* 掉线故障只报一次 */
 
 /* ★方向修正表：某台电机装反了，就把对应位置 1。
@@ -138,22 +189,128 @@ static void apply(float vx, float vy, float w_dps)
     v[2] = vx + vy - k * w;
     v[3] = vx - vy + k * w;
 
-    /* ② 线速度(mm/s) → 转速(rpm)：v / 周长 × 75.0 */
-    for (i = 0U; i < EMM_COUNT; i++) {
-        float   rpm_f = v[i] * 60.0f / (3.14159265f * WHEEL_D_MM);
-        int16_t rpm;
+    /* ② ★按比例缩放（整体等比缩小），不要逐轮单独砍。
+     *
+     *   逐轮限幅（if (rpm > RPM_MAX) rpm = RPM_MAX）的毛病：
+     *   转弯时四个轮子速度不一样，先撞上限的那个被砍、其它没砍，
+     *   四个轮子之间的比例被破坏 → 车会走歪、转角不准。
+     *
+     *   正确做法：找出最快的那一个轮子，超限就把四轮一起按同一比例缩小，
+     *   这样"运动方向和转向比例"保持不变，只是整体变慢。 */
+    {
+        const float v_limit = (float)RPM_MAX * 3.14159265f * WHEEL_D_MM / 60.0f;
+        float vmax_wheel = 0.0f;
+        uint8_t j;
 
-        if (s_invert[i] != 0U) rpm_f = -rpm_f;
-
-        rpm = (int16_t)rpm_f;
-        if (rpm >  RPM_MAX) rpm =  RPM_MAX;
-        if (rpm < -RPM_MAX) rpm = -RPM_MAX;
-        if ((rpm > -RPM_DEADBAND) && (rpm < RPM_DEADBAND)) rpm = 0;
-
-        if ((rpm > (s_last_rpm[i] + 1)) || (rpm < (s_last_rpm[i] - 1))) {
-            (void)Emm_SetSpeed(i, rpm);
-            s_last_rpm[i] = rpm;
+        for (j = 0U; j < EMM_COUNT; j++) {
+            float a = fabsf(v[j]);
+            if (a > vmax_wheel) vmax_wheel = a;
         }
+        if (vmax_wheel > v_limit) {
+            float sc = v_limit / vmax_wheel;
+            for (j = 0U; j < EMM_COUNT; j++) {
+                v[j] *= sc;
+            }
+        }
+    }
+
+    /* ③ 线速度(mm/s) → 转速(rpm)，先把四台都算出来存进 target[] */
+    {
+        int16_t target[EMM_COUNT];
+        uint8_t changed = 0U;
+
+        for (i = 0U; i < EMM_COUNT; i++) {
+            float   rpm_f = v[i] * 60.0f / (3.14159265f * WHEEL_D_MM);
+            int16_t rpm;
+
+            if (s_invert[i] != 0U) rpm_f = -rpm_f;
+
+            rpm = (int16_t)rpm_f;
+            /* 上面已经按比例缩放过，这里只做最后的安全钳位 */
+            if (rpm >  RPM_MAX) rpm =  RPM_MAX;
+            if (rpm < -RPM_MAX) rpm = -RPM_MAX;
+            if ((rpm > -RPM_DEADBAND) && (rpm < RPM_DEADBAND)) rpm = 0;
+
+            target[i] = rpm;
+            if ((rpm > (s_last_rpm[i] + 1)) || (rpm < (s_last_rpm[i] - 1))) {
+                changed = 1U;
+            }
+        }
+
+        /* ★四个轮子目标都是 0 → 用"立即停止"（FE 98 广播），不要发 0 转速。
+         *   发 0 转速走的是减速斜坡：acc=200rpm/s，100rpm 要 0.5 秒才停，
+         *   这段时间轮子还要再转约 0.83 圈 —— 就是"停下后又溜一圈"的原因。
+         *
+         * ★但必须加迟滞：接近目标时速度会在 0 附近来回跨阈值，
+         *   如果每一拍都急停，就变成"急停→重新起步→急停"的死循环，
+         *   表现是车尾段一顿一顿。所以要求连续 3 拍（60ms）都是 0 才急停。 */
+        if ((target[0] == 0) && (target[1] == 0) &&
+            (target[2] == 0) && (target[3] == 0)) {
+            s_zero_cnt++;
+        } else {
+            s_zero_cnt = 0U;
+        }
+
+        if (s_zero_cnt >= 3U) {
+            if (s_stopped == 0U) {          /* 只在"还在动"时发一次急停 */
+                (void)Emm_AllStop();
+                s_stopped = 1U;
+            }
+            for (i = 0U; i < EMM_COUNT; i++) {
+                s_last_rpm[i] = 0;
+            }
+            return;
+        }
+
+        /* ③ 下发
+         * ★CHASSIS_SYNC_START = 1 时用"同步触发"：四台先缓存、再统一开跑，
+         *   起步完全对齐——但它对丢帧【零容忍】：
+         *   某台只要漏收一帧 F6，触发时它就完全没有命令、彻底不转。
+         *   在 CAN 还没做扎实（没开自动重传、总线有丢帧）的阶段，
+         *   这个模式会把"转速不对"放大成"完全不转"，所以先关掉。
+         *   等 CAN 稳了（自动重传打开、60Ω 终端、不再丢帧），再打开。 */
+#if (CHASSIS_SYNC_START != 0)
+        if (changed != 0U) {
+            for (i = 0U; i < EMM_COUNT; i++) {
+                (void)Emm_SetSpeedSync(i, target[i]);
+                s_last_rpm[i] = target[i];
+            }
+            Emm_TriggerSync();
+        }
+#else
+        /* 逐台立即执行 + 限频轮转。
+         * ★三层保护：
+         *   ① 只有"真的塞进 CAN 邮箱"才记账；失败不记账，下一拍自动重试。
+         *      （CAN 只有 3 个发送邮箱，一次连发 4 条时后两条会被丢，
+         *        以前不管成败都记账 → 被丢的两台永远补不回来 → "后两台不转"）
+         *   ② 变化小于 RPM_SEND_DUP 就不发（减少总线压力）
+         *   ③ 每拍最多发 RPM_SEND_MAX 条，剩下的下一拍补（避免把邮箱塞爆，
+         *      也给"位置查询帧"留出发送机会 —— 查询发不出去会导致误判断线） */
+        {
+            uint8_t sent  = 0U;
+            uint8_t k;
+            /* ★起步瞬间（上一拍还是"已停"）允许一次性发完四条。
+             *   否则四个轮子的命令会被拆成两拍（相隔 20~40ms）下发，
+             *   起步时前面的轮子先推、后面的还没动 → 车头被推得偏一下，
+             *   看起来就是"转完 90° 起步往左偏"。 */
+            uint8_t limit = (s_stopped != 0U) ? EMM_COUNT : RPM_SEND_MAX;
+
+            for (k = 0U; (k < EMM_COUNT) && (sent < limit); k++) {
+                int16_t diff;
+
+                i = (uint8_t)((s_send_cursor + k) % EMM_COUNT);
+                diff = (int16_t)(target[i] - s_last_rpm[i]);
+                if ((diff >= RPM_SEND_DUP) || (diff <= -RPM_SEND_DUP)) {
+                    if (Emm_SetSpeed(i, target[i]) == 0U) {
+                        s_last_rpm[i] = target[i];
+                        sent++;
+                    }
+                }
+            }
+            s_send_cursor = (uint8_t)((s_send_cursor + 1U) % EMM_COUNT);
+        }
+        (void)changed;
+#endif
     }
 
     s_stopped = 0U;                         /* 现在在动，解除"已停车"锁存 */
@@ -170,12 +327,17 @@ static void track(float tx, float ty, float tyaw)
 
     float ex = tx - Odom_X();               /* 世界系位置误差 */
     float ey = ty - Odom_Y();
+    float eth = norm180(tyaw - yaw);        /* 朝向还差多少度 */
 
     float vxw = KP_POS * ex;                /* 世界系期望速度 */
     float vyw = KP_POS * ey;
     float vmag = sqrtf(vxw * vxw + vyw * vyw);
 
     float vxb, vyb, w;
+
+    /* 纯跟踪：位置误差 → 平移速度，朝向误差 → 角速度，然后下发。
+     * ★"到点停稳再原地转"不在这里，而在 Chassis_Update() 的航点分支里——
+     *   本函数只负责"按给定朝向把车跟到某个点"。 */
 
     /* 限速：误差很大时不至于一步冲出去 */
     if (vmag > VMAX_MMPS) {
@@ -189,7 +351,8 @@ static void track(float tx, float ty, float tyaw)
     vyb = -vxw * s + vyw * c;    /*左方向车体速度*/
 
     /* 朝向环 */
-    w = KP_YAW * norm180(tyaw - yaw);   /*车体角速度*/
+    /* P 项：拉回目标朝向；D 项：用实测角速度抑制过冲（消除蛇行） */
+    w = KP_YAW * eth - KD_YAW * s_yaw_rate_dps;
     if (w >  WMAX_DPS) w =  WMAX_DPS;
     if (w < -WMAX_DPS) w = -WMAX_DPS;
 
@@ -229,11 +392,26 @@ void Chassis_Stop(void)
     if (s_stopped != 0U) return;            /* 已经停了，不要每 20ms 刷一次 CAN */
 
     (void)Emm_AllStop();                    /* 广播：四台同一个帧里同时停 */
+
+#if (CHASSIS_SYNC_START != 0)
+    /* ★同步模式下要额外清"缓存区"：如果还有没被触发的旧命令，
+     *   下次触发会把它们放出来，车会突然动一下。
+     *   所以补一组"转速 0 + 触发"，确保缓存干净。 */
+    for (i = 0U; i < EMM_COUNT; i++) {
+        (void)Emm_SetSpeedSync(i, 0);
+        s_last_rpm[i] = 0;
+    }
+    Emm_TriggerSync();
+#else
     for (i = 0U; i < EMM_COUNT; i++) {
         s_last_rpm[i] = 0;
     }
+#endif
+
     s_stopped = 1U;
     s_mode    = MODE_IDLE;
+    s_turn_phase  = 0U;          /* 停车后转角状态机复位 */
+    s_leg_started = 0U;          /* 下一段重新取起始朝向 */
 }
 
 
@@ -264,9 +442,40 @@ void Chassis_MoveBy(int16_t dx_mm, int16_t dy_mm)
 
 void Chassis_Update(void)
 {
+    /* ── 0) 先更新"实测角速度"（给航向环 D 项用）──
+     * 模块只输出角度、没有直接的角速度帧，所以用航向差分算：
+     *     ω ≈ Δyaw / Δt
+     * ★必须每拍只算一次（不管后面走哪个分支都用同一个值），
+     *   否则多个分支各自算会用到不同的 dt，D 项会抖。 */
+    {
+        uint32_t now_yaw = HAL_GetTick();
+        float    y_now   = Odom_YawDeg();
+
+        if (s_yaw_last_init != 0U) {
+            float dt_s = (float)(now_yaw - s_yaw_t_ms) / 1000.0f;
+            if ((dt_s > 0.005f) && (dt_s < 0.2f)) {
+                s_yaw_rate_dps = norm180(y_now - s_yaw_last) / dt_s;
+            }
+        } else {
+            s_yaw_last_init = 1U;
+            s_yaw_rate_dps  = 0.0f;
+        }
+        s_yaw_last   = y_now;
+        s_yaw_t_ms   = now_yaw;
+    }
+
     /* ── 安全 0：电机不全在线就绝不动 ──
-     * 少一台在线，里程计会错、车会走歪，比停下更危险。 */
+     * 少一台在线，里程计会错、车会走歪，比停下更危险。
+     *
+     * ★但必须加迟滞：CAN 偶发丢包会让在线位图瞬间掉一位，
+     *   如果一掉就急停，车会一顿一顿（实测日志里每次都是
+     *   "[EVENT] 故障 arg1=2" 紧跟一次急停）。
+     *   现在要求连续 5 拍（100ms）都不全在线才真停。 */
     if (Emm_OnlineMask() != 0x0FU) {
+        s_offline_cnt++;
+        if (s_offline_cnt < 5U) {
+            return;                 /* 疑似偶发丢包：这拍不发新速度，保持原速 */
+        }
         Chassis_Stop();
         if ((s_fault_sent == 0U) && (s_evt != 0)) {
             s_evt(EVT_FAULT, (uint8_t)(FAULT_MOTOR_OFF & 0xFFU), 0U);
@@ -274,7 +483,8 @@ void Chassis_Update(void)
         }
         return;
     }
-    s_fault_sent = 0U;
+    s_offline_cnt = 0U;
+    s_fault_sent  = 0U;
 
     /* ── 模式 1：视觉对位（走到临时目标点就结束） ── */
     if (s_mode == MODE_MOVE) {
@@ -312,15 +522,60 @@ void Chassis_Update(void)
                     (tp.y_mm - Odom_Y()) * (tp.y_mm - Odom_Y()));
         eth = norm180(tp.yaw_deg - Odom_YawDeg());
 
-        /* 两种"到达"：
-         *   flags bit0 = 1 → 停稳点：位置 25mm 内 且 朝向 3° 内 才算到
-         *   flags bit0 = 0 → 擦过点：进 60mm 圈就换下一个，不停车（走折线更顺） */
+        /* 停稳点的完整动作序列：
+         *   ① 车头还没朝本段方向 → 【完全停死 200ms】 → ②【原地转到本段方向】
+         *   ③ 朝这个方向【直行】到点 → ④ 到点后再检查一次朝向，不对就原地补转
+         *
+         * ★航点里的 yaw 是"到达该点时车头应朝的方向"，也就是"从上一个点走到
+         *   这个点，车应当朝哪"。所以必须【先转好方向再走】，而不是走完再转。
+         *   之前写成"走完再转"，车就会保持上一段朝向横着平移过去。 */
         if ((tp.flags & 0x01U) != 0U) {
-            if (!((d < ARRIVE_MM) && (fabsf(eth) < ARRIVE_YAW_DEG))) {
-                s_mode = MODE_NAV;
-                track(tp.x_mm, tp.y_mm, tp.yaw_deg);
+            /* ── 阶段①：本段还没起步 → 先对准本段方向 ── */
+            if (s_leg_started == 0U) {
+                if (fabsf(eth) > ARRIVE_YAW_DEG) {
+                    /* 先停稳 */
+                    if (s_turn_phase == 0U) {
+                        s_turn_phase = 1U;
+                        s_turn_t0    = HAL_GetTick();
+                    }
+                    if (s_turn_phase == 1U) {
+                        apply(0.0f, 0.0f, 0.0f);        /* 速度全 0 → 触发急停 */
+                        if ((HAL_GetTick() - s_turn_t0) >= TURN_SETTLE_MS) {
+                            s_turn_phase = 2U;
+                        }
+                        return;
+                    }
+                    /* 再原地转（平移速度 0，只出角速度） */
+                    {
+                        /* 原地转也带 D 项：不然 90° 会冲过头再摆回来 */
+                        float w = KP_YAW * eth - KD_YAW * s_yaw_rate_dps;
+                        if (w >  WMAX_DPS) w =  WMAX_DPS;
+                        if (w < -WMAX_DPS) w = -WMAX_DPS;
+                        apply(0.0f, 0.0f, w);
+                    }
+                    return;
+                }
+                /* 方向已经对上了 → 本段开走 */
+                s_leg_yaw     = tp.yaw_deg;
+                s_leg_started = 1U;
+                s_turn_phase  = 0U;
+            }
+
+            /* ── 阶段②：朝本段方向直行到点 ── */
+            if (d >= ARRIVE_MM) {
+                track(tp.x_mm, tp.y_mm, s_leg_yaw);
                 return;
             }
+
+            /* ── 阶段③：位置到了，朝向还有点歪 → 原地补转 ── */
+            if (fabsf(eth) > ARRIVE_YAW_DEG) {
+                float w = KP_YAW * eth - KD_YAW * s_yaw_rate_dps;
+                if (w >  WMAX_DPS) w =  WMAX_DPS;
+                if (w < -WMAX_DPS) w = -WMAX_DPS;
+                apply(0.0f, 0.0f, w);
+                return;
+            }
+            /* 位置 + 朝向都到位 → 这个点完成 */
         } else {
             if (d >= PASS_MM) {
                 s_mode = MODE_NAV;
@@ -333,6 +588,9 @@ void Chassis_Update(void)
         {
             uint8_t stg = tp.stage;
 
+            s_turn_phase  = 0U;             /* 转角状态机复位 */
+            s_leg_started = 0U;             /* 下一段重新取起始朝向（就是刚转到的朝向） */
+
             Nav_Advance();                  /* 吃掉这个点 */
             if (s_evt != 0) s_evt(EVT_ARRIVED, stg, 0U);
 
@@ -342,4 +600,20 @@ void Chassis_Update(void)
             }
         }
     }
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+ * 调试接口：读上次真正下发的转速
+ * ═══════════════════════════════════════════════════════════════════
+ * 为什么需要：车不动的时候分不清是"底盘没算速度"还是"算出来了电机没动"。
+ * 把这个值发到上位机，一看就知道：
+ *   一直是 0        → 底盘逻辑没往下发（队列空 / 状态不对 / 被安全条件拦住）
+ *   有值但车不动    → 电机侧问题（没使能 / CAN 丢帧 / 方向）
+ */
+int16_t Chassis_LastRpm(uint8_t idx)
+{
+    if (idx >= EMM_COUNT) {
+        return 0;
+    }
+    return s_last_rpm[idx];
 }

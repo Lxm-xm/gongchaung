@@ -32,6 +32,7 @@
 #include "bsp_can.h"
 #include "emm_v5_wrap.h"
 #include "odom.h"
+#include "imu.h"         /* 陀螺仪：只服务底盘，不参与上下位机协议 */
 #include "chassis.h"     /* 底盘运动控制：航点 → 四轮转速 */
 #include "screen.h"
 
@@ -46,6 +47,7 @@ static uint16_t s_seq;
 
 /* 上一次发心跳的时刻（毫秒） */
 static uint32_t s_last_hb;
+static uint32_t s_last_diag;               /* 上次发 CAN 诊断帧的时刻 */
 
 /*0x13 变量*/
 typedef enum {
@@ -78,6 +80,8 @@ static char s_task_code[24];
  * 阈值：> 300ms 告警（TODO：等有屏幕后闪灯），> 1500ms 直接停车并置故障。 */
 static uint32_t s_last_pi_ms;    /* 最近一次收到上位机任何帧的时刻 */
 
+/* ★诊断：本次启动的复位原因（位含义见 LinkTest_Init 里的注释） */
+static uint8_t  s_rst_cause;
 /* ── 停稳（STABLE）上报 ──
  * Pi 收到 STABLE 才做 AMCL 纠偏，所以这个事件必须由“车确实停了”触发。
  * 现在底盘还没做，先用 s_need_stable 手动置位（暂停时会置），
@@ -88,18 +92,18 @@ static uint8_t  s_still_armed;   /* 1 = 停稳计时已经起跑 */
 static uint32_t s_still_since;   /* 开始静止的时刻 */
 
 /* 调试开关：验收 ACK/队列时先关掉 POSE，免得 20Hz 刷屏看不见别的帧 */
-#define POSE_ENABLE   0
+#define POSE_ENABLE   1
 static uint32_t s_last_pose_ms;
 static uint32_t s_pose_cnt;          /* 累计发了几帧，调试用 */
 
 /* 前向声明：send_frame 定义在文件下方，send_pose 要先用到它 */
 static void send_frame(uint8_t type, const uint8_t *pl, uint16_t len);
 
-#if (SQUARE_TEST == 0U)
-/* ★临时测试：上电后直接给电机转速，验证 CAN（测完删掉） */
-static uint8_t  s_motor_test_done;   /* 0=还没发，1=已发过 */
-static uint32_t s_motor_test_t0;     /* 上电时刻 */
-#endif
+// #if (SQUARE_TEST == 0U)
+// /* ★临时测试：上电后直接给电机转速，验证 CAN（测完删掉） */
+ // static uint8_t  s_motor_test_done;   /* 0=还没发，1=已发过 */
+ // static uint32_t s_motor_test_t0;     /* 上电时刻 */
+// #endif
 
 /* 0x80位姿上报,20Hz */
 #if (POSE_ENABLE != 0)
@@ -117,14 +121,29 @@ static void send_pose(void)
      */
     p.x_mm      = Odom_X();
     p.y_mm      = Odom_Y();
-    p.yaw_ddeg  = (uint16_t)(Odom_YawDeg() * 10.0f);
-    p.vx_mmps   = 0;
-    p.vy_mmps   = 0;
+    p.yaw_ddeg  = (int16_t)(Odom_YawDeg() * 10.0f);
+    /* ★必须用 int16_t，不能写 uint16_t！
+     *   (uint16_t)(-1789.0f) 是"负数转无符号"，在 ARM 上属于未定义行为，
+     *   实测结果直接是 0 —— 表现为 yaw 只要是负角度就变成 0.0，
+     *   所以转过 180° 后会看到"yaw 突然归零"的假象（其实陀螺仪一直是对的）。
+     *   yaw_ddeg 本身是 int16_t 字段，用 int16_t 转型才能保住负号。 */
+    /* ★临时诊断：vx = 左前轮实际下发转速，vy = IMU 自己算的 yaw（和上面 yaw 对照） */
+    p.vx_mmps   = Chassis_LastRpm(0U);              /* 左前轮转速 */
+    p.vy_mmps   = (int16_t)(Imu_YawDeg() * 10.0f);  /* IMU 自己的 yaw（0.1°） */
     p.state     = (uint8_t)s_mission;   /* ← 接第 1 步做的状态机 */
     p.stage     = s_cur_stage;          /* ← 当前第几段（收到 0x11 时更新） */
     p.enc_mask  = Emm_OnlineMask();                /* 还没有编码器 */
-    p.imu_ok    = 0;                    /* 还没有陀螺仪 */
-    p.fault     = s_fault;              /* 断链 / 电机掉线 / 打滑等 */
+    /* ★临时诊断：优先用 Imu_DebugState()，它能区分
+     *   0 = 一个字节都没收到（接线/插座 UART 不对）
+     *   1 = 正常
+     *   2 = 收到字节但帧校验全错（波特率不对）
+     * 调好之后改成：p.imu_ok = Imu_Ok() ? 1U : 0U; */
+    p.imu_ok    = Imu_DebugState();
+    /* ★临时：高字节打上固件标记 0xB1，用来确认新固件到底有没有烧进去。
+     *   v1 = 0xB0（角度帧用 #if 关掉）
+     *   v2 = 0xB1（角度帧代码彻底删掉，纯积分）← 现在这版
+     *   烧录确认无误后，把这行改回： p.fault = s_fault; */
+    p.fault     = (uint16_t)(0xD000U | s_fault);
 
     send_frame(MSG_POSE, (const uint8_t *)&p, (uint16_t)sizeof(p));
     s_pose_cnt++;
@@ -283,6 +302,14 @@ static uint8_t handle_mission_cmd(const uint8_t *pl, uint16_t len)
         }
         Nav_Clear();                      /* ★必须清：上一轮的残留航点不清掉，
                                            *   第二轮会从"上一轮剩下的点"开始走 */
+
+        /* ★把"现在"定义成新原点：
+         *   否则上一轮停在 (616,0)，这一轮目标 (600,0) 就在身后 16mm，
+         *   车几乎不动却报"到位"——表现就是"有时候很准、有时候差很多"。
+         *   清零后每轮都从 (0,0,0°) 出发，重复性才有可比性。 */
+        Odom_Init();
+        Imu_ResetYaw();
+
         s_cur_stage   = 0U;
         s_fault       = 0U;
         s_need_stable = 0U;
@@ -454,6 +481,25 @@ void LinkTest_Init(void)
     s_still_since = 0U;
 
     Frame_Reset();      /* 清拆帧状态机与统计 */
+
+    /* ★诊断：读复位原因并清掉，用来判断"板子是不是在跑的过程中自己重启了"。
+     *   如果车跑一半 yaw 归零、x/y 归零，很可能是 MCU 复位（电机启动拉低电源
+     *   导致 BOR 掉电复位最常见）。把这些位报给上位机就能确认。 */
+    {
+        uint32_t csr = RCC->CSR;
+        uint8_t  bits = 0U;
+
+        if ((csr & RCC_CSR_PORRSTF)  != 0U) bits |= 0x01U;  /* 上电复位 */
+        if ((csr & RCC_CSR_PINRSTF)  != 0U) bits |= 0x02U;  /* 复位引脚 */
+        if ((csr & RCC_CSR_BORRSTF)  != 0U) bits |= 0x04U;  /* ★掉电复位（电压跌落） */
+        if ((csr & RCC_CSR_SFTRSTF)  != 0U) bits |= 0x08U;  /* 软件复位 */
+        if ((csr & RCC_CSR_IWDGRSTF) != 0U) bits |= 0x10U;  /* 看门狗 */
+        if ((csr & RCC_CSR_WWDGRSTF) != 0U) bits |= 0x20U;  /* 窗口看门狗 */
+        if ((csr & RCC_CSR_LPWRRSTF) != 0U) bits |= 0x40U;  /* 低功耗 */
+
+        s_rst_cause = bits;
+        __HAL_RCC_CLEAR_RESET_FLAGS();
+    }
     Nav_Init();         /* 清航点队列 */
     Uart1_Init();       /* 启动 USART1 单字节中断接收 */
     Screen_Init();
@@ -461,6 +507,7 @@ void LinkTest_Init(void)
     BspCan_SetRxCallback(Emm_OnCanRx);
     Emm_Init();
     Odom_Init();
+    Imu_Init();                     /* 启动 USART6 接收陀螺仪（只给底盘用） */
     Chassis_Init();                 /* ★四台电机全部使能（原来只使能了 1 号） */
     Chassis_SetEventCallback(chassis_report);
 
@@ -504,26 +551,27 @@ void LinkTest_Step(void)
      * BspCan_SendExt 超时丢掉，表现为"只有两台转"。四台 80ms 轮一圈，
      * 且 Chassis_Init() 已使能全部电机，不需要再逐台发使能帧。
      * 2 秒后用广播一条停全部，避免留着旧转速。 */
-    if (s_motor_test_done == 0U) {
-        if (s_motor_test_t0 == 0U) {
-            s_motor_test_t0 = now;
-        }
-        if ((now - s_motor_test_t0) >= 500U &&
-            (now - s_motor_test_t0) <  2500U) {
-            static uint8_t s_test_idx = 0U;
-            /* 右前(1)、右后(3)镜像安装，符号要和 chassis.c 的 s_invert 一致 */
-            static const int16_t s_test_dir[EMM_COUNT] = { -100, 100, -100, 100 };
-            (void)Emm_SetSpeed(s_test_idx, s_test_dir[s_test_idx]);
-            s_test_idx = (uint8_t)((s_test_idx + 1U) % EMM_COUNT);
-        } else if ((now - s_motor_test_t0) >= 2500U) {
-            (void)Emm_AllStop();               /* 广播：四台一起停 */
-            s_motor_test_done = 1U;
-        }
-    }
+    // if (s_motor_test_done == 0U) {
+    //     if (s_motor_test_t0 == 0U) {
+    //         s_motor_test_t0 = now;
+    //     }
+    //     if ((now - s_motor_test_t0) >= 100U &&
+    //         (now - s_motor_test_t0) <  2500U) {
+    //         static uint8_t s_test_idx = 0U;
+    //         /* 右前(1)、右后(3)镜像安装，符号要和 chassis.c 的 s_invert 一致 */
+    //         static const int16_t s_test_dir[EMM_COUNT] = { -100, 100, -100, 100 };
+    //         (void)Emm_SetSpeed(s_test_idx, s_test_dir[s_test_idx]);
+    //         s_test_idx = (uint8_t)((s_test_idx + 1U) % EMM_COUNT);
+    //     } else if ((now - s_motor_test_t0) >= 2500U) {
+    //         (void)Emm_AllStop();               /* 广播：四台一起停 */
+    //         s_motor_test_done = 1U;
+    //     }
+    // }
 
 
     Emm_Poll(now);              /* 每 20ms 向四台电机要一次位置 */
     BspCan_Poll();              /* 把收到的 CAN 回包派发给 emm_v5 解析 */
+    Imu_Update(0.02f);          /* 陀螺仪：角速度预测 + 角度帧修正 */
     Odom_Update();              /* ★里程计：用最新的编码器值更新 x/y/yaw */
     /* ★底盘：RUN 时跟航点走，其它状态一律停 */
     if (s_mission == MISSION_RUN) {
@@ -551,7 +599,7 @@ void LinkTest_Step(void)
 
     /* ② 位姿 20Hz：每 50ms 一帧（和心跳完全不同频，不能放进同一个 if） */
 #if (POSE_ENABLE != 0)
-    if ((now - s_last_pose_ms) >= 50U) {
+    if ((now - s_last_pose_ms) >= 100U) {
         s_last_pose_ms = now;
         send_pose();
     }
@@ -587,7 +635,13 @@ void LinkTest_Step(void)
      * ★调试期临时把 1500 放大到 60000（60 秒）：手动串口助手发命令有间隔，
      *   否则会误触发断链。比赛前（上位机每 500ms 发心跳）必须改回 1500。 */
     if (s_mission == MISSION_RUN) {
-        uint32_t age = now - s_last_pi_ms;
+        /* ★必须先比大小再相减：s_last_pi_ms 是在 on_frame 里用"最新的
+         *   HAL_GetTick()"写入的，而 now 是本轮循环开头取的快照。
+         *   如果同一轮里时钟又走了 1ms，now - s_last_pi_ms 会下溢成
+         *   约 42 亿，直接判成"断链 60 秒"，车走一半突然 HOLD。
+         *   现象：帧明明一直在收（rx/ok 都在涨），却报 LINK_LOST，
+         *         而且时有时无 —— 取决于那一轮有没有跨毫秒。 */
+        uint32_t age = (now >= s_last_pi_ms) ? (now - s_last_pi_ms) : 0U;
         if (age > 60000U) {
             s_mission     = MISSION_HOLD;
             s_fault      |= FAULT_LINK_LOST;
@@ -600,6 +654,24 @@ void LinkTest_Step(void)
         }
     }
 #endif  /* SQUARE_TEST == 0U */
+
+    /* ④-b CAN 诊断帧（0x85），每 500ms 一帧
+     * 内容：TEC / REC / LEC / 发送失败次数 / 四台回包计数
+     * 用途：顿挫时一眼看出是"总线误码"还是"某台不回包"。 */
+    if ((now - s_last_diag) >= 500U) {
+        uint8_t cd[8];
+        uint8_t tec = 0U, rec = 0U, lec = 0U;
+        uint32_t txf = 0U;
+
+        s_last_diag = now;
+        BspCan_Diag(&tec, &rec, &lec, &txf);
+        cd[0] = tec;
+        cd[1] = rec;
+        cd[2] = (uint8_t)(txf & 0xFFU);
+        cd[3] = lec;
+        Emm_ReplyCounts(&cd[4]);
+        send_frame(MSG_CAN_DIAG, cd, 8U);
+    }
 
     /* ⑤ 串口屏内容（内部有 dirty 判断，内容没变就不会真发） */
     switch (s_mission) {
@@ -618,15 +690,18 @@ void LinkTest_Step(void)
         s_last_hb = now;
 
         hb[0] = 0U;                            /* evt=0：心跳 */
-        hb[1] = (uint8_t)Uart1_RxTotal();      /* 收到多少原始字节 */
-        hb[2] = (uint8_t)Frame_OkCount();      /* 多少帧 CRC 通过 */
-        hb[3] = (uint8_t)Frame_BadCount();     /* 多少帧帧头/版本/长度/CRC 出错 */
-        hb[4] = (uint8_t)Uart1_ErrTotal();     /* 多少字节被 ORE/FE/NE 吃掉 */
-        hb[5] = (uint8_t)s_mission;          /* ← 新增：任务状态 */
+        /* ★改成 16 位，才能判断"线到底通不通"：
+         *   8 位计数器对 256 取模，收到 256 字节和收到 0 字节显示一样，
+         *   之前就是被这个骗过好几次。 */
+        hb[1] = (uint8_t)(Uart1_RxTotal() & 0xFFU);          /* 收字节 低字节 */
+        hb[2] = (uint8_t)((Uart1_RxTotal() >> 8) & 0xFFU);   /* 收字节 高字节 */
+        hb[3] = (uint8_t)(Frame_OkCount() & 0xFFU);          /* 好帧 低字节 */
+        hb[4] = (uint8_t)((Frame_OkCount() >> 8) & 0xFFU);   /* 好帧 高字节 */
+        hb[5] = (uint8_t)s_mission;              /* 任务状态 */
         hb[6] = (uint8_t)Nav_Count();            /* 队列里有几个点 */
-        hb[7] = (s_last_stage > 0xFFU) ? 0xFFU : (uint8_t)s_last_stage;  /* 最近段号 */
-        hb[8] = s_last_wp;                       /* 最近一帧的航点数 */
-        hb[9]  = (uint8_t)Emm_OnlineMask();       /* 电机在线位图：0x0F=四台全在线 */
+        hb[7] = Uart1_RxState();                 /* 0x20=已武装等字节, 0x22=正在收 */
+        hb[8] = s_rst_cause;                     /* 复位原因位图 */
+        hb[9] = (uint8_t)Emm_OnlineMask();       /* 电机在线位图：0x0F=四台全在线 */
         send_frame(MSG_EVENT, hb, 10U);  /* evt=0 即心跳 */
     }
 }

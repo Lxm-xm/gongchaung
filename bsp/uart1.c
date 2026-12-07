@@ -50,6 +50,64 @@ static volatile uint32_t s_rx_total;
  * 必须计数，否则你在任务里看到的永远只是"没数据"。 */
 static volatile uint32_t s_err_total;
 
+/* ══════════════════════════════════════════════════════════════════
+ * 发送缓冲（非阻塞）
+ * ══════════════════════════════════════════════════════════════════
+ * 为什么不再用 HAL_UART_Transmit：
+ *   那是阻塞发送，发 26 字节的 POSE 帧要 2.3ms，而且一旦 UART 忙就等到
+ *   100ms 超时。整个工程是**单任务 20ms 轮询**，任何一次阻塞都会拖慢
+ *   控制环（底盘、里程计全在同一个循环里）。
+ *
+ * 现在：Uart1_Write() 只把数据塞进环形缓冲就返回（微秒级），
+ *       真正的搬运交给中断，发完一截自动接着发下一截。
+ */
+#define TX_SIZE   512U                     /* 必须是 2 的幂，才能用 & 取模 */
+static uint8_t  s_txbuf[TX_SIZE];
+static uint16_t s_tx_head;                 /* 任务里写 */
+static uint16_t s_tx_tail;                 /* 中断里推进 */
+static uint16_t s_tx_chunk;                /* 本次中断正在发的字节数 */
+static volatile uint8_t s_tx_busy;         /* 1 = 有发送正在进行 */
+
+static uint16_t tx_pending(void)
+{
+    return (uint16_t)((s_tx_head - s_tx_tail) & (TX_SIZE - 1U));
+}
+
+/* 把缓冲里的数据交给中断；已经在发就直接返回 */
+static void tx_kick(void)
+{
+    uint16_t n;
+    uint16_t chunk;
+
+    if (s_tx_busy != 0U) {
+        return;
+    }
+    n = tx_pending();
+    if (n == 0U) {
+        return;
+    }
+
+    /* 只发"从 tail 到缓冲区末尾"这一段连续内存，剩下的靠 TxCplt 接着发 */
+    chunk = (uint16_t)(TX_SIZE - s_tx_tail);
+    if (chunk > n) {
+        chunk = n;
+    }
+
+    s_tx_chunk = chunk;
+    s_tx_busy  = 1U;
+    if (HAL_UART_Transmit_IT(&huart1, &s_txbuf[s_tx_tail], chunk) != HAL_OK) {
+        s_tx_busy = 0U;                    /* HAL 忙（还没发完上一笔），下次再试 */
+    }
+}
+
+/* 由 usart.c 的 HAL_UART_TxCpltCallback() 调用（中断上下文） */
+void Uart1_OnTxCplt(void)
+{
+    s_tx_tail = (uint16_t)((s_tx_tail + s_tx_chunk) & (TX_SIZE - 1U));
+    s_tx_busy = 0U;
+    tx_kick();                             /* 还有就接着发 */
+}
+
 /* 清掉 RXNE / ORE 残留标志。
  * ★顺序不能反：必须"先读 SR，再读 DR"，这一对读操作才清得掉 ORE。
  *   只读 DR 或只读 SR 都清不干净，症状是"刚重新武装就立刻又报溢出"。 */
@@ -84,6 +142,10 @@ void Uart1_Init(void)
     s_tail = 0U;
     s_rx_total = 0U;
     s_err_total = 0U;
+    s_tx_head = 0U;                 /* 发送缓冲也要复位 */
+    s_tx_tail = 0U;
+    s_tx_chunk = 0U;
+    s_tx_busy = 0U;
 
     /* 本工程 CubeMX 已经在 USART1 的 MspInit 里调过
      *   HAL_NVIC_SetPriority(USART1_IRQn, ...);
@@ -155,9 +217,21 @@ void Uart1_Write(const uint8_t *buf, int len)
     if ((buf == 0) || (len <= 0)) {
         return;
     }
-    /* 阻塞发送，超时 100ms（26 字节在 115200 下只要 2.3ms，100ms 足够宽松）。
-     * 最后那个 (void) 表示"我不关心返回值"，避免编译告警。 */
-    (void)HAL_UART_Transmit(&huart1, (uint8_t *)buf, (uint16_t)len, 100U);
+
+    /* ★非阻塞：只往环形缓冲里塞，塞满就丢掉多余的（绝不在这里等）。
+     *   512 字节缓冲、POSE 26 字节 @10Hz，正常情况下永远不会满。 */
+    {
+        int i;
+        for (i = 0; i < len; i++) {
+            uint16_t nh = (uint16_t)((s_tx_head + 1U) & (TX_SIZE - 1U));
+            if (nh == s_tx_tail) {
+                break;                      /* 满了：丢弃剩余，宁可丢帧也不卡控制环 */
+            }
+            s_txbuf[s_tx_head] = buf[i];
+            s_tx_head = nh;
+        }
+    }
+    tx_kick();
 }
 
 uint32_t Uart1_RxTotal(void)
@@ -168,4 +242,13 @@ uint32_t Uart1_RxTotal(void)
 uint32_t Uart1_ErrTotal(void)
 {
     return s_err_total;
+}
+
+/**
+ * @brief 读 USART1 的接收状态（调试用）
+ * @note  HAL_UART_STATE_READY = 0x20 / BUSY_RX = 0x22 / RESET = 0x00
+ */
+uint8_t Uart1_RxState(void)
+{
+    return (uint8_t)huart1.RxState;
 }

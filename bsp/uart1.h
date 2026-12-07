@@ -52,6 +52,13 @@ int  Uart1_Read(uint8_t *buf, int len);
 void Uart1_Write(const uint8_t *buf, int len);
 
 /**
+ * @brief 发送完成回调（中断上下文调用）
+ * @note  由 usart.c 的 HAL_UART_TxCpltCallback() 转发进来。
+ *        Uart1_Write 现在是非阻塞的（只往环形缓冲塞），
+ *        真正的发送由中断一截一截搬运，发完一截在这里接着发下一截。
+ */
+void Uart1_OnTxCplt(void);
+/**
  * @brief 接收出错后的恢复：清 ORE/RXNE 残留标志 + 重新武装接收
  * @note  只能在 HAL_UART_ErrorCallback 里调用（中断上下文）。
  *        HAL 遇到 ORE 会调 UART_EndRxTransfer() 把接收彻底关掉、
@@ -72,5 +79,15 @@ uint32_t Uart1_RxTotal(void);
  *        说明线上真的没信号；如果它在涨，是线上有信号但被错误吃掉了。
  */
 uint32_t Uart1_ErrTotal(void);
+
+/**
+ * @brief 读 HAL 里 USART1 的接收状态机（调试用）
+ * @return 0x20=READY（已武装，等字节）、0x22=BUSY_RX（正在收）、
+ *         0x00=RESET（没初始化）、其它值=异常
+ * @note  用途：区分两种"收不到数据"——
+ *        · RxTotal 不涨 + RxState=0x20 → 接收是好的，是线上真没字节（接线/对端不发）
+ *        · RxState 不是 0x20    → 接收根本没武装，是固件初始化问题
+ */
+uint8_t Uart1_RxState(void);
 
 #endif /* UART1_H */
