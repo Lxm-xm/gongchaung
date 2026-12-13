@@ -81,8 +81,7 @@ static volatile uint8_t  s_jump_cnt;    /* 连续跳变计数 */
 static volatile uint32_t s_last_ms;     /* 最近一次收到有效帧的时刻 */
 
 /* ── 临时诊断（调好后可删）── */
-static volatile uint8_t  s_rx_bytes;    /* 收到多少字节 */
-static volatile uint8_t  s_frame_cnt;   /* 收到多少有效帧 */
+static volatile bool s_rx_seen;         /* 收到过字节，不随字节计数回绕 */
 static volatile int16_t  s_raw_d4;      /* d4..d5 原始值 */
 
 /* 单字节接收缓冲 */
@@ -122,7 +121,6 @@ static void imu_parse(const uint8_t *f)
 
         s_raw_d4  = le16(&f[6]);
         s_last_ms = HAL_GetTick();
-        s_frame_cnt++;
 
         if (s_prev_valid == 0U) {
             /* 第一帧：只记参考点，yaw 从 0 开始 */
@@ -162,8 +160,7 @@ void Imu_Init(void)
     s_prev_valid = 0U;              /* 第一帧会建立参考点 */
     s_jump_cnt   = 0U;
     s_last_ms    = HAL_GetTick();
-    s_rx_bytes   = 0U;
-    s_frame_cnt  = 0U;
+    s_rx_seen    = false;
     s_raw_d4     = 0;
 
     /* 启动单字节中断接收 */
@@ -174,7 +171,7 @@ void Imu_OnRxByteFromIsr(void)
 {
     uint8_t b = s_rx_byte;
 
-    s_rx_bytes++;
+    s_rx_seen = true;
 
     if (s_idx == 0U) {
         if (b == IMU_HDR) {             /* 只在帧首认 0x55 */
@@ -216,7 +213,7 @@ float Imu_YawDeg(void)
 
 bool Imu_Ok(void)
 {
-    return ((HAL_GetTick() - s_last_ms) < IMU_TIMEOUT_MS);
+    return s_prev_valid != 0U && (HAL_GetTick() - s_last_ms) < IMU_TIMEOUT_MS;
 }
 
 void Imu_ResetYaw(void)
@@ -231,13 +228,13 @@ void Imu_ResetYaw(void)
 
 uint8_t Imu_DebugState(void)
 {
-    if (s_rx_bytes == 0U) {
+    if (!s_rx_seen) {
         return 0U;                      /* 一个字节都没收到 */
     }
     if (Imu_Ok()) {
         return 1U;                      /* 正常 */
     }
-    return 2U;                          /* 有字节但没解析出有效帧 */
+    return 2U;                          /* 无有效帧或已超时 */
 }
 
 int16_t Imu_RawD0(void)
