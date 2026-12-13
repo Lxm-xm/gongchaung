@@ -50,7 +50,7 @@ void Imu_ResetYaw(void);
  * @brief 临时诊断（调好后删掉）：
  *        0 = 一个字节都没收到 → 接线或插座 UART 不对
  *        1 = 正常
- *        2 = 有字节但帧全部校验失败 → 波特率不对
+ *        2 = 有字节但尚无有效帧，或有效帧已超时
  */
 uint8_t Imu_DebugState(void);
 

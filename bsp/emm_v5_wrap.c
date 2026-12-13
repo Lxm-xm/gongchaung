@@ -10,7 +10,7 @@
  *      「位置追踪」和「在线检测」。
  */
 #include "emm_v5_wrap.h"
-#include "Emm_V5.h"     /* 官方 API */
+#include "emm_v5.h"     /* 官方 API */
 #include "bsp_can.h"    /* BspCan_SendExt */
 #include <string.h>
 
