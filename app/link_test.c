@@ -35,6 +35,13 @@
 #include "imu.h"         /* 陀螺仪：只服务底盘，不参与上下位机协议 */
 #include "chassis.h"     /* 底盘运动控制：航点 → 四轮转速 */
 #include "screen.h"
+#include "servo.h"       /* 塔吊：物料盘旋转 + 夹爪开合（两路 50Hz 舵机） */
+
+/* ★临时排查开关（v40）：
+ *   1 = 正常启用舵机（Servo_Init / Servo_Step 都会跑）
+ *   0 = 完全不用舵机代码（连 Init 都不调）→ 用来对比"是不是舵机代码导致的"
+ *   查完把这里恢复成 1。 */
+#define SERVO_ENABLE   1U
 
 /* 心跳周期。正式值 500ms：配合断链阈值，连丢 3 个心跳（1.5s）才判断开。
  * 太快浪费带宽，太慢则上位机要很久才发现车已经死了。
@@ -99,11 +106,11 @@ static uint32_t s_pose_cnt;          /* 累计发了几帧，调试用 */
 /* 前向声明：send_frame 定义在文件下方，send_pose 要先用到它 */
 static void send_frame(uint8_t type, const uint8_t *pl, uint16_t len);
 
-// #if (SQUARE_TEST == 0U)
-// /* ★临时测试：上电后直接给电机转速，验证 CAN（测完删掉） */
- // static uint8_t  s_motor_test_done;   /* 0=还没发，1=已发过 */
- // static uint32_t s_motor_test_t0;     /* 上电时刻 */
-// #endif
+//  #if (SQUARE_TEST == 0U)
+//  /* ★临时测试：上电后直接给电机转速，验证 CAN（测完删掉） */
+//   static uint8_t  s_motor_test_done;   /* 0=还没发，1=已发过 */
+//   static uint32_t s_motor_test_t0;     /* 上电时刻 */
+//  #endif
 
 /* 0x80位姿上报,20Hz */
 #if (POSE_ENABLE != 0)
@@ -128,6 +135,14 @@ static void send_pose(void)
      *   所以转过 180° 后会看到"yaw 突然归零"的假象（其实陀螺仪一直是对的）。
      *   yaw_ddeg 本身是 int16_t 字段，用 int16_t 转型才能保住负号。 */
     /* ★临时诊断：vx = 左前轮实际下发转速，vy = IMU 自己算的 yaw（和上面 yaw 对照） */
+    /* ★★ 当前临时改成"串口收包诊断"（查 PC→MCU 为什么不通）：
+     *      raw  字段 = USART1 收到的字节总数（16 位）
+     *      iyaw 字段 = 校验通过的好帧数（乘 10 显示，工具会除以 10 还原）
+     *   判读：
+     *      加 `s` 前后 raw 不涨   → PC→MCU 这根线断 / 没接 / 接反
+     *      raw 涨但 ok 不涨       → 收到字节但帧全错（波特率/CRC/线路干扰）
+     *      raw 和 ok 都涨         → 接收正常，问题在 MCU 的处理逻辑
+     *   查完改回： vx = Chassis_LastRpm(0); vy = Imu_YawDeg()*10; */
     p.vx_mmps   = Chassis_LastRpm(0U);              /* 左前轮转速 */
     p.vy_mmps   = (int16_t)(Imu_YawDeg() * 10.0f);  /* IMU 自己的 yaw（0.1°） */
     p.state     = (uint8_t)s_mission;   /* ← 接第 1 步做的状态机 */
@@ -143,7 +158,7 @@ static void send_pose(void)
      *   v1 = 0xB0（角度帧用 #if 关掉）
      *   v2 = 0xB1（角度帧代码彻底删掉，纯积分）← 现在这版
      *   烧录确认无误后，把这行改回： p.fault = s_fault; */
-    p.fault     = (uint16_t)(0xD000U | s_fault);
+    p.fault     = (uint16_t)(0xD900U | s_fault);
 
     send_frame(MSG_POSE, (const uint8_t *)&p, (uint16_t)sizeof(p));
     s_pose_cnt++;
@@ -445,6 +460,27 @@ static void on_frame(uint8_t type, uint16_t seq, const uint8_t *payload, uint16_
         result = 0U;                   /* 上位机心跳：不用做事，回 ACK 即可 */
         break;
 
+    case MSG_SERVO_CMD:
+        /* ★舵机角度指令（标定用）：payload = id(1) + deg(2, int16, 0.1°)
+         *   id: 0=物料台 1=雷达伸缩 2=云台 3=夹取
+         *   例：01 2C 03 → id=1, 0x032C=812 → 81.2°
+         * 长度不对回 2；id 越界回 4。 */
+        if (len < 3U) {
+            result = 2U;
+        } else {
+            uint8_t id  = payload[0];
+            int16_t deg10 = (int16_t)((uint16_t)payload[1] |
+                                      ((uint16_t)payload[2] << 8));
+
+            if (id >= SERVO_COUNT) {
+                result = 4U;
+            } else {
+                Servo_SetTarget((ServoId_t)id, (float)deg10 / 10.0f);
+                result = 0U;
+            }
+        }
+        break;
+
     default:
         result = 3U;                   /* ★未知命令要如实回 3，不能一律回 0 */
         break;
@@ -510,6 +546,9 @@ void LinkTest_Init(void)
     Imu_Init();                     /* 启动 USART6 接收陀螺仪（只给底盘用） */
     Chassis_Init();                 /* ★四台电机全部使能（原来只使能了 1 号） */
     Chassis_SetEventCallback(chassis_report);
+#if (SERVO_ENABLE != 0)
+    Servo_Init();                   /* ★塔吊舵机：物料盘 + 夹爪，回到初始角度 */
+#endif
 
 #if (SQUARE_TEST != 0U)
     /* 写死测试：上电就把四个角压进航点队列，直接进入 RUN，不等串口命令 */
@@ -551,23 +590,21 @@ void LinkTest_Step(void)
      * BspCan_SendExt 超时丢掉，表现为"只有两台转"。四台 80ms 轮一圈，
      * 且 Chassis_Init() 已使能全部电机，不需要再逐台发使能帧。
      * 2 秒后用广播一条停全部，避免留着旧转速。 */
-    // if (s_motor_test_done == 0U) {
-    //     if (s_motor_test_t0 == 0U) {
-    //         s_motor_test_t0 = now;
-    //     }
-    //     if ((now - s_motor_test_t0) >= 100U &&
-    //         (now - s_motor_test_t0) <  2500U) {
-    //         static uint8_t s_test_idx = 0U;
-    //         /* 右前(1)、右后(3)镜像安装，符号要和 chassis.c 的 s_invert 一致 */
-    //         static const int16_t s_test_dir[EMM_COUNT] = { -100, 100, -100, 100 };
-    //         (void)Emm_SetSpeed(s_test_idx, s_test_dir[s_test_idx]);
-    //         s_test_idx = (uint8_t)((s_test_idx + 1U) % EMM_COUNT);
-    //     } else if ((now - s_motor_test_t0) >= 2500U) {
-    //         (void)Emm_AllStop();               /* 广播：四台一起停 */
-    //         s_motor_test_done = 1U;
-    //     }
+ 
     // }
-
+//     /* 临时：开机 2 秒后开始来回摆，每秒一次 */
+//     /* 每秒换一个舵机、换一个角度 */
+// static uint32_t t0; static uint8_t step;
+// if ((now - t0) > 1500) {
+//     t0 = now;
+//     switch (step % 4) {
+//     case 0: Servo_SetTarget(SERVO_TRAY,   (step & 4) ? 150 : 30); break;
+//     case 1: Servo_SetTarget(SERVO_RADAR,  (step & 4) ? 150 : 30); break;
+//     case 2: Servo_SetTarget(SERVO_GIMBAL, (step & 4) ? 150 : 30); break;
+//     case 3: Servo_SetTarget(SERVO_GRIP,   (step & 4) ? 100 : 40); break;
+//     }
+//     step++;
+// }
 
     Emm_Poll(now);              /* 每 20ms 向四台电机要一次位置 */
     BspCan_Poll();              /* 把收到的 CAN 回包派发给 emm_v5 解析 */
@@ -592,6 +629,9 @@ void LinkTest_Step(void)
 #endif
 
     Screen_Poll();              /* 串口屏：把缓冲里的指令往外推（非阻塞） */
+#if (SERVO_ENABLE != 0)
+    Servo_Step();               /* 塔吊舵机：当前角度朝目标角度推进一小步（软启动） */
+#endif
     /* ① 收帧 */
     while (Uart1_Read(&b, 1) == 1) {
         Frame_Feed(b, on_frame);
@@ -671,6 +711,21 @@ void LinkTest_Step(void)
         cd[3] = lec;
         Emm_ReplyCounts(&cd[4]);
         send_frame(MSG_CAN_DIAG, cd, 8U);
+
+#if (SERVO_ENABLE != 0)
+        /* ★同时上报四路舵机当前角度（0.1°），标定时对着看 */
+        {
+            uint8_t sd[2U * SERVO_COUNT];
+            uint8_t k;
+
+            for (k = 0U; k < SERVO_COUNT; k++) {
+                int16_t a10 = (int16_t)(Servo_GetAngle((ServoId_t)k) * 10.0f);
+                sd[k * 2U]      = (uint8_t)((uint16_t)a10 & 0xFFU);
+                sd[k * 2U + 1U] = (uint8_t)(((uint16_t)a10 >> 8) & 0xFFU);
+            }
+            send_frame(MSG_SERVO_ST, sd, (uint16_t)sizeof(sd));
+        }
+#endif
     }
 
     /* ⑤ 串口屏内容（内部有 dirty 判断，内容没变就不会真发） */
@@ -704,4 +759,6 @@ void LinkTest_Step(void)
         hb[9] = (uint8_t)Emm_OnlineMask();       /* 电机在线位图：0x0F=四台全在线 */
         send_frame(MSG_EVENT, hb, 10U);  /* evt=0 即心跳 */
     }
-}
+
+     }
+    

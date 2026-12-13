@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 serial_debug.py —— 没有上位机时，用 PC 串口给下位机发指令、看位姿
@@ -50,6 +50,8 @@ MSG_POSE = 0x80
 MSG_EVENT = 0x81
 MSG_ACK = 0x82
 MSG_CAN_DIAG = 0x85
+MSG_SERVO_ST = 0x86
+MSG_SERVO_CMD = 0x16
 
 CMD_START, CMD_PAUSE, CMD_RESUME, CMD_ABORT, CMD_CLEAR, CMD_HOLD = 1, 2, 3, 4, 5, 6
 
@@ -109,6 +111,12 @@ class FrameBuilder:
             body += bytes([flags & 0xFF, 0])
         return self.build(MSG_STAGE_PLAN, bytes(body))
 
+    def servo_cmd(self, sid: int, deg: float) -> bytes:
+        """舵机角度指令：id(1) + deg(2, int16, 0.1°)"""
+        d = int(round(deg * 10.0))
+        return self.build(MSG_SERVO_CMD,
+                          bytes([sid & 0xFF, d & 0xFF, (d >> 8) & 0xFF]))
+
     def vision_adjust(self, dx, dy, flags=0) -> bytes:
         dxi, dyi = int(dx), int(dy)
         p = bytes([dxi & 0xFF, (dxi >> 8) & 0xFF,
@@ -162,6 +170,7 @@ class App:
         self.last_pose = None
         self.last_hb = None                  # 最近一帧心跳（t 命令用）
         self.last_diag = None                # 最近一帧 CAN 诊断（t 命令用）
+        self.servo_ang = [0.0, 0.0, 0.0, 0.0]  # 四路舵机当前角度（SERVO_ST）
         self.lock = threading.Lock()
         self.hb_stop = threading.Event()
         self.hb_count = 0                    # 已发心跳次数（判断心跳线程还活着）
@@ -272,6 +281,12 @@ class App:
                 self.emit("  [DIAG ] TEC=%-3d REC=%-3d LEC=%s 发送失败=%-3d | 回包 FL=%-3d FR=%-3d RL=%-3d RR=%-3d"
                           % (payload[0], payload[1], lec_names.get(payload[3], payload[3]),
                              payload[2], payload[4], payload[5], payload[6], payload[7]))
+        elif mtype == MSG_SERVO_ST and len(payload) >= 8:
+            self.servo_ang = [struct.unpack_from("<h", payload, k * 2)[0] / 10.0
+                              for k in range(4)]
+            if self.watch:
+                self.emit("  [SERVO] 物料台=%.1f°  雷达=%.1f°  云台=%.1f°  夹取=%.1f°"
+                          % tuple(self.servo_ang))
         elif mtype == MSG_ACK and len(payload) == 4:
             req_seq = payload[0] | (payload[1] << 8)
             t = payload[2]
@@ -294,6 +309,11 @@ class App:
         f = self.fb.stage_plan([(x, y, yaw, flags)])
         self.send(f, "航点(%.0f,%.0f,%.1f°)" % (x, y, yaw))
 
+    def cmd_servo(self, sid, deg):
+        names = ["物料台", "雷达伸缩", "云台", "夹取"]
+        n = names[sid] if 0 <= sid < len(names) else str(sid)
+        self.send(self.fb.servo_cmd(sid, deg), "舵机 %s -> %.1f°" % (n, deg))
+
     def cmd_move(self, dx, dy):
         self.send(self.fb.vision_adjust(dx, dy), "视觉偏移(%d,%d)" % (dx, dy))
 
@@ -304,6 +324,9 @@ class App:
                   % (x, y, yaw / 10.0, STATE_NAMES.get(st, st), enc, flt))
         else:
             print("  还没收到 POSE 帧（检查接线/波特率）")
+        a = self.servo_ang
+        print("  舵机: 物料台=%.1f° 雷达=%.1f° 云台=%.1f° 夹取=%.1f°"
+              % (a[0], a[1], a[2], a[3]))
         print("  PC 心跳已发 %d 次（停了就说明心跳线程挂了）" % self.hb_count)
         if self.last_hb:
             rx, ok, st, nav, rxst, rst, enc = self.last_hb
@@ -338,6 +361,7 @@ HELP = """
   sq [边长] [X0] [Y0]     走一个正方形（默认 1000mm，从原点起）
   m 段 点1 ； 段 点2 ...   多点下发，例： m 0 1 300 0 0 ； 0 1 600 0 0
   v DX DY                 视觉对位偏移（车体系，mm）
+  sv ID DEG               舵机角度：0=物料台 1=雷达伸缩 2=云台 3=夹取，例：sv 3 45
   t                       打印当前状态
   w                       实时显示开/关（默认关，打字不会被打断）
   ?                       帮助
@@ -467,6 +491,8 @@ def main():
                                  "段%d 共%d点" % (stage, len(pts)))
                 elif op == "v":
                     app.cmd_move(int(parts[1]), int(parts[2]))
+                elif op == "sv":
+                    app.cmd_servo(int(parts[1]), float(parts[2]))
                 elif op == "t":
                     app.print_state()
                 elif op == "w":

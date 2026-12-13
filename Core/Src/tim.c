@@ -44,7 +44,7 @@ void MX_TIM2_Init(void)
   htim2.Instance = TIM2;
   htim2.Init.Prescaler = 83;
   htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim2.Init.Period = 1999;
+  htim2.Init.Period = 19999;
   htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_PWM_Init(&htim2) != HAL_OK)
@@ -70,6 +70,13 @@ void MX_TIM2_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN TIM2_Init 2 */
+
+  /* ★启动 TIM2 的两路 PWM（CubeMX 只生成了配置，没生成 Start）。
+   *   TIM2_CH1(PA0) = 物料台旋转舵机
+   *   TIM2_CH2(PA1) = 雷达伸缩舵机
+   *   放在 USER CODE 段里，CubeMX 重新生成不会覆盖。 */
+  (void)HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
+  (void)HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2);
 
   /* USER CODE END TIM2_Init 2 */
   HAL_TIM_MspPostInit(&htim2);

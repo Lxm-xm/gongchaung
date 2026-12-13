@@ -41,12 +41,14 @@
 #define MSG_MISSION_CMD     0x13U   /* 开始 / 暂停 / 继续 / 中止 / 清空 */
 #define MSG_HEARTBEAT       0x14U   /* 上位机心跳（证明它还活着） */
 #define MSG_VISION_ADJUST   0x15U   /* 视觉对位偏移（抓取前，可能连发 2~3 次） */
+#define MSG_SERVO_CMD       0x16U   /* ★舵机角度指令（标定/调试用）：id(1) + deg(2，0.1°) */
 
 /* ---------------- 命令字：下位机 → 上位机 ---------------- */
 #define MSG_POSE            0x80U   /* 位姿上报，20Hz */
 #define MSG_EVENT           0x81U   /* 事件上报（到位/抓放成功/故障/心跳） */
 #define MSG_ACK             0x82U
-#define MSG_CAN_DIAG        0x85U   /* ★诊断：CAN 错误计数 + 每台回包数 */   /* 命令应答 */
+#define MSG_CAN_DIAG        0x85U   /* ★诊断：CAN 错误计数 + 每台回包数 */
+#define MSG_SERVO_ST        0x86U   /* ★舵机状态：4 路当前角度（int16，0.1°）×4 = 8 字节 */
 
 /* ---------------- 0x12 的 mode 字段 ----------------
  * "追加"和"替换"是两种完全不同的语义，混用会让车走回头路：

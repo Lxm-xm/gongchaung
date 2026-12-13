@@ -62,7 +62,7 @@
 /* 速度限制 */
 #define VMAX_MMPS         600.0f     /* 平移最大速度 mm/s */
 #define WMAX_DPS          120.0f      /* 旋转最大角速度 °/s */
-#define RPM_MAX           140        /* 单轮最大转速，防止写错参数飙车 */
+#define RPM_MAX           400        /* 单轮最大转速，防止写错参数飙车 */
 
 /* 起步方式开关：
  *   0 = 逐台立即执行（默认，抗丢帧：丢一帧只是晚一次更新）
@@ -104,6 +104,15 @@
  *   1.0+ = 阻尼很强，转得慢但很稳
  * ★实测角速度是从航向差分算出来的（模块只给角度，没有直接的角速度帧）。 */
 #define KD_YAW            0.5f
+
+/* 抛物线刹车用的减速度（mm/s²）。
+ * 允许的最高速度按 v = √(2·a·(剩余距离)) 算，
+ * 这样"从当前速度正好停在目标点"在物理上成立，不会冲过头。
+ *   a 越大 → 刹车越狠、越晚开始减速
+ *   a 越小 → 刹车越柔、越早开始减速
+ * 从 VMAX=400 刹停需要的距离 = VMAX²/(2a)：
+ *   a=400 → 200mm    a=600 → 133mm    a=800 → 100mm */
+#define DECEL_MMPS2       400.0f
 
 /* 到位判定 */
 #define ARRIVE_MM         20.0f      /* 位置误差 < 25mm */
@@ -328,6 +337,7 @@ static void track(float tx, float ty, float tyaw)
     float ex = tx - Odom_X();               /* 世界系位置误差 */
     float ey = ty - Odom_Y();
     float eth = norm180(tyaw - yaw);        /* 朝向还差多少度 */
+    float d    = sqrtf(ex * ex + ey * ey);  /* 离目标还有多远 */
 
     float vxw = KP_POS * ex;                /* 世界系期望速度 */
     float vyw = KP_POS * ey;
@@ -339,11 +349,32 @@ static void track(float tx, float ty, float tyaw)
      * ★"到点停稳再原地转"不在这里，而在 Chassis_Update() 的航点分支里——
      *   本函数只负责"按给定朝向把车跟到某个点"。 */
 
-    /* 限速：误差很大时不至于一步冲出去 */
-    if (vmag > VMAX_MMPS) {
-        float sc = VMAX_MMPS / vmag;
-        vxw *= sc;
-        vyw *= sc;
+    /* ── 限速：取"VMAX"和"抛物线刹车允许速度"里的较小者 ──
+     *
+     * 抛物线刹车：v_allow = √(2·a·剩余距离)
+     *   这是"从当前速度匀减速、正好停在目标点"的物理公式。
+     *   有了它，高速接近目标时不会冲过头，到点速度趋近 0。
+     *
+     * 和原来的纯 P 限幅的区别：
+     *   纯 P：v = KP·d，速度随距离线性下降，到点时仍有 KP·d 的残余速度
+     *   抛物线：v = √(2a·d)，越接近目标速度掉得越快，到点几乎静止
+     */
+    {
+        float avail = d - ARRIVE_MM;        /* 还要走多远（扣掉"到点就算到了"的圈） */
+        float v_brk;
+        float v_cmd;
+
+        if (avail < 0.0f) {
+            avail = 0.0f;
+        }
+        v_brk = sqrtf(2.0f * DECEL_MMPS2 * avail);
+        v_cmd = (v_brk < VMAX_MMPS) ? v_brk : VMAX_MMPS;
+
+        if ((vmag > v_cmd) && (vmag > 0.001f)) {
+            float sc = v_cmd / vmag;        /* ★按比例缩，方向不变 */
+            vxw *= sc;
+            vyw *= sc;
+        }
     }
 
     /* 世界系 → 车体系（旋转 -yaw） */
