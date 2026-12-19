@@ -15,7 +15,8 @@
 | `HALF_DIAG_MM` | `app/odom.c` | 168.9 | 转弯角度，错了每次转弯都偏 |
 | `WHEEL_D_MM` | `app/chassis.c` | 75.0 | 逆解用，必须和 `MM_PER_REV` 一致 |
 | `HALF_DIAG_MM` | `app/chassis.c` | 202.3f | **必须和 odom.c 完全相同** |
-| `s_invert[]` | `app/chassis.c` | {0,0,0,0} | 单台电机方向修正 |
+| `s_node[]` | `bsp/emm_v5_wrap.c` | {4,3,2,1,5,6} | 左前、右前、左后、右后、升降、伸缩的 CAN 地址 |
+| `s_invert[]` | `app/wheel_direction.h` | {0,1,0,1} | 电机和里程计共用的轮向 |
 | `VMAX_MMPS` | `app/chassis.c` | 400 | 平移最大速度 |
 | `WMAX_DPS` | `app/chassis.c` | 90 | 旋转最大角速度 |
 | `RPM_MAX` | `app/chassis.c` | 120 | 单轮转速上限（防飙车） |
@@ -60,10 +61,10 @@
 
 **判据**：四轮都朝**车头方向**转
 
-**不对怎么改**：哪个轮子反向，就把 `chassis.c` 里对应位置改成 1
+以行驶方向为前，左前、右前、左后、右后的 CAN 地址依次为 4、3、2、1。轮位由 `bsp/emm_v5_wrap.c` 的 `s_node[]` 决定，轮向由 `app/wheel_direction.h` 决定。前进时 X 应增加，俯视逆时针旋转时 yaw 应增加。停稳点平移阶段航向偏差超过 15° 会请求停车、清空航点并上报故障 0x20。确认停稳并排除原因后，输入 `a` 清除故障。
 
 ```c
-static const uint8_t s_invert[EMM_COUNT] = { 0U, 0U, 0U, 0U };
+static const uint8_t s_invert[EMM_COUNT] = { 0U, 1U, 0U, 1U };
 /*                                            LF  RF  LB  RB  */
 ```
 

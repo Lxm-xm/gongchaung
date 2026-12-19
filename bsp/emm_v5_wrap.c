@@ -10,13 +10,14 @@
  *      「位置追踪」和「在线检测」。
  */
 #include "emm_v5_wrap.h"
+#include "crane_home.h"
 #include "emm_v5.h"     /* 官方 API */
 #include "bsp_can.h"    /* BspCan_SendExt */
 #include <string.h>
 
-/* 节点地址：下标 0=左前 1=右前 2=左后 3=右后（和官方电机拨码一致）
- *           4=塔吊上下伸缩（地址 5）  5=塔吊前后伸缩（地址 6） */
-static const uint8_t s_node[EMM_NODE_TOTAL] = { 1U, 2U, 3U, 4U, 5U, 6U };
+/* 实车以当前车头为前。索引顺序为左前、右前、左后、右后、升降、伸缩。
+ * 查询、下发和回包解码共用此表。换地址时同步核对 wheel_direction.h。 */
+static const uint8_t s_node[EMM_NODE_TOTAL] = { 4U, 3U, 2U, 1U, 5U, 6U };
 
 /* ── can_SendCmd：官方命令最终都调这里 ── */
 /* 最近一次发送是否成功（0=成功 1=超时被丢）。
@@ -25,11 +26,72 @@ static const uint8_t s_node[EMM_NODE_TOTAL] = { 1U, 2U, 3U, 4U, 5U, 6U };
  *   表现就是"固定后两台电机不转"。 */
 static uint8_t s_send_fail;
 
+/**
+ * @brief 官方命令的 CAN 出口：自动处理"超过 8 字节"的拆包
+ *
+ * ★手册 4.2.1（CAN 通讯）：
+ *   经典 CAN 一帧数据最多 8 字节。官方 Emm_V5 的位置模式命令（0xFD）组出来
+ *   是 13 字节（地址+功能码+10 字节数据+0x6B），一帧根本装不下。
+ *   手册规定的拆包规则：
+ *     扩展帧 ID = (Addr << 8) | Packet，Packet 从 0 开始计数
+ *     每包数据第一个字节都是功能码，后面最多跟 7 字节
+ *   例：01 FD 01 0F A0 00 00 01 FA 00 00 00 6B
+ *       → 包0: ID 0100, 数据 FD 01 0F A0 00 00 01 FA
+ *       → 包1: ID 0101, 数据 FD 00 00 00 6B
+ *
+ * 之前没拆包 → 长度 12 > 8 被 BspCan_SendExt 直接拒绝 → 所有位置模式命令
+ * 都发不出去（上层只能看到"状态不允许"）。
+ */
 void can_SendCmd(volatile uint8_t *cmd, uint8_t len)
 {
-    uint8_t addr = cmd[0];
-    s_send_fail = BspCan_SendExt(((uint32_t)addr << 8),
-                                 (const uint8_t *)&cmd[1], (uint8_t)(len - 1U));
+    uint8_t addr;
+    uint8_t code;
+    uint8_t total;
+    uint8_t packet;
+    uint8_t pos;
+    uint8_t buf[8];
+
+    if ((cmd == 0) || (len < 2U)) {
+        s_send_fail = 1U;
+        return;
+    }
+
+    addr  = cmd[0];
+    code  = cmd[1];
+    total = (uint8_t)(len - 1U);        /* 去掉地址后的字节数（含功能码） */
+
+    /* ── 不超过 8 字节：一帧直接发（Packet = 0）── */
+    if (total <= 8U) {
+        s_send_fail = BspCan_SendExt(((uint32_t)addr << 8),
+                                     (const uint8_t *)&cmd[1], total);
+        return;
+    }
+
+    /* ── 超过 8 字节：按手册拆包 ── */
+    s_send_fail = 0U;
+    packet = 0U;
+    pos    = 2U;                        /* cmd[1] 是功能码，每包都要带 */
+
+    while (pos < len) {
+        uint8_t n = 0U;
+
+        buf[n++] = code;
+        while ((n < 8U) && (pos < len)) {
+            buf[n++] = cmd[pos++];
+        }
+
+        s_send_fail = BspCan_SendExt(((uint32_t)addr << 8) | (uint32_t)packet,
+                                     buf, n);
+        if (s_send_fail != 0U) {
+            return;                     /* 某包发失败：整条命令作废，上层重试 */
+        }
+        /* 等上一包真正发上总线再发下一包，避免多包连发挤占邮箱或让驱动器来不及收 */
+        if (pos < len && BspCan_WaitTxIdle(5U)) {
+            s_send_fail = 1U;
+            return;
+        }
+        packet++;
+    }
 }
 
 /** 取最近一次发送结果：0=成功 1=失败 */
@@ -47,6 +109,15 @@ static uint32_t s_last_rx[EMM_NODE_TOTAL]; /* 最近一次收到回包的时刻 
 static uint8_t  s_online;                  /* bit0..5 在线位图 */
 static uint32_t s_rx_cnt[EMM_NODE_TOTAL];  /* 每台回包次数（诊断用） */
 
+static uint8_t s_crane_div[2];          /* 各自的下一个轮询项目 */
+static int16_t s_rpm[EMM_NODE_TOTAL];
+static uint16_t s_cur[EMM_NODE_TOTAL];  /* 0x27 相电流 mA */
+
+uint8_t Emm_Node(uint8_t idx)
+{
+    return idx < EMM_NODE_TOTAL ? s_node[idx] : 0U;
+}
+
 static int32_t unwrap(int32_t raw, int32_t last)
 {
     int32_t d = raw - last;
@@ -63,7 +134,12 @@ void Emm_Init(void)
     for (i = 0U; i < EMM_NODE_TOTAL; i++) {
         /* 标成"2 秒前"，避免上电头 200ms 误报"全部在线" */
         s_last_rx[i] = HAL_GetTick() - 2000U;
+
+        s_rpm[i] = 0;
+        s_cur[i] = 0U;
     }
+    memset(s_crane_div, 0, sizeof(s_crane_div));
+    Crane_Init();
     s_online = 0U;
 }
 
@@ -122,13 +198,12 @@ void Emm_TriggerSync(void)
 uint8_t Emm_AllStop(void)
 {
     Emm_V5_Stop_Now(0U, false);   /* 地址 0 = 广播，四台一起停 */
-    return 0U;
+    return s_send_fail;
 }
 
 void Emm_Poll(uint32_t now_ms)
 {
     uint8_t i;
-    static uint8_t s_crane_div;             /* 塔吊查询分频计数 */
 
     /* ① 在线判定：400ms 内收到过回包就算在线 */
     s_online = 0U;
@@ -162,33 +237,78 @@ void Emm_Poll(uint32_t now_ms)
         Emm_V5_Read_Sys_Params(s_node[i], S_CPOS);
     }
 
-    /* ③ 塔吊两台（上下 / 前后）每 4 拍查一次（80ms）。
-     *   它们动作慢，不需要 20ms 的位置；省下的发送机会留给底盘四轮，
-     *   避免邮箱挤占导致底盘掉包。 */
-    s_crane_div++;
-    if ((s_crane_div & 0x03U) == 0U) {
-        Emm_V5_Read_Sys_Params(s_node[EMM_CRANE_LIFT], S_CPOS);
-        Emm_V5_Read_Sys_Params(s_node[EMM_CRANE_EXT],  S_CPOS);
+    /* ③ 塔吊两台（上下 / 前后）4 项查询分摊到 4 拍里（每拍 2 帧，每项仍保持 80ms 刷新）。
+     *   避免每 80ms 单拍突发 12 帧挤占邮箱/RX FIFO，防止 22 多包回包丢末尾帧。 */
+    static const SysParams_t poll[] = {S_CPOS,S_OFLAG,S_VEL,S_CPHA};
+    for (i=EMM_CRANE_LIFT; i<=EMM_CRANE_EXT; ++i) {
+        /* 本拍被点动或参数命令占用时，把这一项顺延到下一拍，
+         * 避免跳过整轮电流或速度采样。另一轴不受影响。 */
+        if (Crane_UsePollSlot(i)) continue;
+        uint8_t k=i-EMM_CRANE_LIFT;
+        Emm_V5_Read_Sys_Params(s_node[i],poll[s_crane_div[k]]);
+        s_crane_div[k]=(uint8_t)((s_crane_div[k]+1U) & 3U);
     }
 
 }
 
+/* ── 原始 CAN 帧环形记录（调试用：看电机到底回了什么） ── */
+#define EMM_RAW_N 8
+typedef struct {
+    uint32_t id;
+    uint8_t  len;
+    uint8_t  d[8];
+} emm_raw_t;
+static emm_raw_t s_rawq[EMM_RAW_N];
+static uint8_t   s_rawq_w;      /* 下一个写入位置 */
+static uint8_t   s_rawq_cnt;    /* 有效条数（最多 8） */
+
 void Emm_OnCanRx(uint32_t id, const uint8_t *d, uint8_t len)
 {
-    uint8_t  node = (uint8_t)((id >> 8) & 0xFFU);   /* 从 CAN ID 取回地址 */
+    if (!d || len < 2U || len > 8U || id > 0xFFFFU) return;
+    /* 记下这一帧（任何地址都记），供调试回放。
+     * ★过滤掉周期轮询帧（0x36 位置 / 0x3B 回零状态 / 0x35 转速 / 0x27 相电流），
+     *   否则 8 格环形缓冲每 160ms 就被冲掉，4C 应答、22 参数、9A/错误帧留不住。 */
+    if ((len > 0U) && (d[0] != 0x36U) && (d[0] != 0x3BU) &&
+        (d[0] != 0x35U) && (d[0] != 0x27U)) {
+        uint8_t i;
+        uint8_t n = (len > 8U) ? 8U : len;
+
+        s_rawq[s_rawq_w].id  = id;
+        s_rawq[s_rawq_w].len = n;
+        for (i = 0U; i < 8U; i++) s_rawq[s_rawq_w].d[i] = (i < n) ? d[i] : 0U;
+        s_rawq_w = (uint8_t)((s_rawq_w + 1U) % EMM_RAW_N);
+        if (s_rawq_cnt < EMM_RAW_N) s_rawq_cnt++;
+    }
+
+    uint8_t  node   = (uint8_t)((id >> 8) & 0xFFU);   /* 从 CAN ID 取回地址 */
+    uint8_t  packet = (uint8_t)(id & 0xFFU);          /* 拆包序号（0=首包） */
     uint8_t  idx;
     uint32_t v;
     int32_t  raw;
 
-    /* 只处理位置回包：d[0]=0x36，长度至少 7 */
-    if (len < 7U) return;
-    if (d[0] != 0x36U) return;
+    if (len < 2U) return;
 
     /* 是我们要管的电机之一吗（6 台：底盘 4 + 塔吊 2） */
     for (idx = 0U; idx < EMM_NODE_TOTAL; idx++) {
         if (s_node[idx] == node) break;
     }
     if (idx >= EMM_NODE_TOTAL) return;
+
+    if (idx >= EMM_CRANE_LIFT && d[0] != 0x36U) {
+        Crane_Rx(idx, packet, d, len);
+    }
+    if (packet != 0U || d[len-1U] != 0x6BU) return;
+    if (d[0] == 0x27U && len == 4U) {
+        s_cur[idx] = (uint16_t)(((uint16_t)d[1] << 8) | d[2]);
+    }
+    if (d[0] == 0x35U && len == 5U && d[1] <= 1U) {
+        int32_t speed = ((int32_t)d[2] << 8) | d[3];
+        s_rpm[idx] = (int16_t)(d[1] ? -speed : speed);
+    }
+
+    /* 只处理位置回包：d[0]=0x36，长度至少 7 */
+    if (len != 7U || d[1] > 1U) return;
+    if (d[0] != 0x36U) return;
 
     s_last_rx[idx] = HAL_GetTick();
     s_rx_cnt[idx]++;                    /* 诊断：这台回过几次包 */
@@ -198,8 +318,14 @@ void Emm_OnCanRx(uint32_t id, const uint8_t *d, uint8_t len)
           ((uint32_t)d[4] << 8)  |  (uint32_t)d[5];
     raw = (d[1] != 0U) ? -(int32_t)v : (int32_t)v;
 
-    s_pos[idx] += unwrap(raw, s_raw[idx]);
-    s_raw[idx]  = raw;
+    if (idx < EMM_COUNT) {
+        s_pos[idx] += unwrap(raw, s_raw[idx]);
+    } else {
+        /* 塔吊 0x36 返回本身就是 32 位多圈绝对计数：回零清 0 时不能按 65536 解卷绕 */
+        s_pos[idx] = raw;
+        Crane_Position(idx, raw);
+    }
+    s_raw[idx] = raw;
 }
 
 int32_t Emm_PosTotal(uint8_t idx)
@@ -243,6 +369,7 @@ uint8_t Emm_PosControl(uint8_t idx, int8_t dir, uint16_t rpm, uint8_t acc,
         mode = 2U;
     }
 
+    if (idx >= EMM_CRANE_LIFT && !Crane_ReservePosition(idx)) return 1U;
     Emm_V5_Pos_Control(s_node[idx],
                        (dir >= 0) ? 0U : 1U,   /* 0=CW 1=CCW */
                        rpm,
@@ -251,18 +378,6 @@ uint8_t Emm_PosControl(uint8_t idx, int8_t dir, uint16_t rpm, uint8_t acc,
                        mode,
                        (sync != 0U));
     return s_send_fail;                 /* 0=已发出去 1=邮箱满，下一拍重试 */
-}
-
-uint8_t Emm_Home(uint8_t idx, uint8_t mode)
-{
-    if (idx >= EMM_NODE_TOTAL) {
-        return 1U;
-    }
-    if (mode > 5U) {
-        mode = 5U;
-    }
-    Emm_V5_Origin_Trigger_Return(s_node[idx], mode, false);
-    return s_send_fail;
 }
 
 uint8_t Emm_ClearPos(uint8_t idx)
@@ -284,6 +399,57 @@ uint8_t Emm_StopIdx(uint8_t idx)
     }
     Emm_V5_Stop_Now(s_node[idx], false);
     return s_send_fail;
+}
+
+/** 0x27 读到的相电流（mA） */
+uint16_t Emm_CurRaw(uint8_t idx)
+{
+    if (idx >= EMM_NODE_TOTAL) return 0U;
+    return s_cur[idx];
+}
+
+/** 0x35 读到的实时转速（RPM，带符号；没读到为 0） */
+int16_t Emm_Rpm(uint8_t idx)
+{
+    if (idx >= EMM_NODE_TOTAL) return 0;
+    return s_rpm[idx];
+}
+
+/**
+ * @brief 取最近收到的原始 CAN 帧（调试用）
+ * @param out 输出缓冲，格式：[条数][每条: id(4 LE) len(1) data(8)]  共 1+13*n 字节
+ * @param cap 输出缓冲大小
+ * @return 实际写入字节数
+ */
+uint8_t Emm_RawSnapshot(uint8_t *out, uint8_t cap)
+{
+    uint8_t n = s_rawq_cnt;
+    uint8_t need;
+    uint8_t k;
+    uint8_t o = 0U;
+
+    if ((out == 0) || (cap < 1U)) return 0U;
+    need = (uint8_t)(1U + n * 13U);
+    if (cap < need) {
+        n = (uint8_t)((cap - 1U) / 13U);
+        need = (uint8_t)(1U + n * 13U);
+    }
+
+    out[o++] = n;
+    /* 按时间顺序：从最古的一条开始 */
+    for (k = 0U; k < n; k++) {
+        uint8_t pos = (uint8_t)((s_rawq_w + EMM_RAW_N - n + k) % EMM_RAW_N);
+        uint8_t i;
+
+        out[o++] = (uint8_t)(s_rawq[pos].id & 0xFFU);
+        out[o++] = (uint8_t)((s_rawq[pos].id >> 8) & 0xFFU);
+        out[o++] = (uint8_t)((s_rawq[pos].id >> 16) & 0xFFU);
+        out[o++] = (uint8_t)((s_rawq[pos].id >> 24) & 0xFFU);
+        out[o++] = s_rawq[pos].len;
+        for (i = 0U; i < 8U; i++) out[o++] = s_rawq[pos].d[i];
+    }
+
+    return need;
 }
 
 /**

@@ -30,6 +30,7 @@
 #include <string.h>        /* memcpy */
 #include "cmsis_os.h"
 #include "bsp_can.h"
+#include "crane_home.h"
 #include "emm_v5_wrap.h"
 #include "odom.h"
 #include "imu.h"         /* 陀螺仪：只服务底盘，不参与上下位机协议 */
@@ -158,7 +159,7 @@ static void send_pose(void)
      *   v1 = 0xB0（角度帧用 #if 关掉）
      *   v2 = 0xB1（角度帧代码彻底删掉，纯积分）← 现在这版
      *   烧录确认无误后，把这行改回： p.fault = s_fault; */
-    p.fault     = (uint16_t)(0xD900U | s_fault);
+    p.fault     = (uint16_t)(0xE700U | s_fault);
 
     send_frame(MSG_POSE, (const uint8_t *)&p, (uint16_t)sizeof(p));
     s_pose_cnt++;
@@ -310,6 +311,10 @@ static uint8_t handle_mission_cmd(const uint8_t *pl, uint16_t len)
         return 2U;                        /* 命令字都没带 */
     }
 
+    if (Crane_Active()) {
+        if (pl[0]==1U || pl[0]==3U) return 1U;
+        if (pl[0]==2U || pl[0]==4U || pl[0]==5U || pl[0]==6U) Crane_AbortAll();
+    }
     switch (pl[0]) {
     case 1U:                              /* START：开始新一轮 */
         if (s_mission != MISSION_IDLE) {
@@ -358,6 +363,7 @@ static uint8_t handle_mission_cmd(const uint8_t *pl, uint16_t len)
         return 0U;
 
     case 6U:                              /* HOLD：原地别动（AMCL 算不出位姿时用） */
+        if (s_mission == MISSION_FAULT) return 1U;
         s_mission     = MISSION_HOLD;
         s_need_stable = 1U;
         s_stable_sent = 0U;
@@ -397,6 +403,13 @@ static void chassis_report(uint8_t evt, uint8_t arg1, uint8_t arg2)
 {
     uint8_t e[3];
 
+    if (evt == EVT_FAULT && arg1 == FAULT_HEADING) {
+        s_fault |= FAULT_HEADING;
+        s_mission = MISSION_FAULT;
+        s_need_stable = 0U;
+        Nav_Clear();
+    }
+
     e[0] = evt;
     e[1] = arg1;
     e[2] = arg2;
@@ -407,6 +420,143 @@ static void chassis_report(uint8_t evt, uint8_t arg1, uint8_t arg2)
  * @brief 收到一帧"CRC 校验通过"的数据后，由 Frame_Feed 回调进来。
  * 现在只做一件事：把收到的命令字原样回一个 ACK。
  */
+/**
+ * @brief 塔吊 CAN 电机指令（0x17）—— 标定/调试用
+ *
+ * payload:
+ *   cmd(1)  1=位置模式  2=回零  3=立即停止  4=使能/失能  5=当前位置清零
+ *   ax (1)  0=上下伸缩(lift, 地址5)  1=前后伸缩(ext, 地址6)
+ * 位置模式还需：
+ *   dir(1) 0=CW 1=CCW
+ *   rpm(2,LE) 0..3000
+ *   acc(1) 0..255
+ *   pulses(4,LE)  3200 脉冲 = 电机 1 圈
+ *   mode(1) 0=相对上一目标 1=绝对坐标 2=相对当前位置
+ * 回零还需：home_mode(1) 0..5（2=碰撞回零）
+ * 使能还需：on(1) 0/1
+ */
+static uint8_t handle_crane_cmd(const uint8_t *pl, uint16_t len)
+{
+    uint8_t cmd;
+    uint8_t ax;
+    uint8_t idx;
+
+    if ((pl == 0) || (len < 2U)) {
+        return 2U;
+    }
+
+    cmd = pl[0];
+    ax  = pl[1];                                   /* 0=lift 1=ext */
+    if (ax > 1U) {
+        return 4U;
+    }
+    idx = (ax == 0U) ? (uint8_t)EMM_CRANE_LIFT : (uint8_t)EMM_CRANE_EXT;
+
+    if (Crane_Active() && cmd!=3U && cmd!=6U && cmd!=9U) return 5U;
+    switch (cmd) {
+    case 1U:                                       /* 位置模式 */
+        if (len < 11U) {
+            return 2U;
+        }
+        {
+            uint8_t  dir    = pl[2];
+            uint16_t rpm    = (uint16_t)((uint16_t)pl[3] | ((uint16_t)pl[4] << 8));
+            uint8_t  acc    = pl[5];
+            uint32_t pulses = (uint32_t)pl[6] | ((uint32_t)pl[7] << 8) |
+                              ((uint32_t)pl[8] << 16) | ((uint32_t)pl[9] << 24);
+            uint8_t  mode   = pl[10];
+
+            if ((dir > 1U) || (mode > 2U)) {
+                return 2U;
+            }
+            if (Emm_PosControl(idx, (int8_t)((dir != 0U) ? -1 : 1),
+                               rpm, acc, pulses, mode, 0U) != 0U) {
+                return 1U;                         /* CAN 发送失败，重发一次 */
+            }
+        }
+        return 0U;
+
+    case 2U:                                       /* 回零 */
+        if (len!=3U || pl[2]>5U) return 2U;
+        if (s_mission!=MISSION_IDLE) return 1U;
+        {
+            bsp_can_diag_t diag;
+            BspCan_Diag(&diag);
+            if (diag.flags || diag.init_errors) return 9U;
+        }
+        return Emm_Home(idx,pl[2]);
+
+    case 3U:                                       /* 立即停止 */
+        if (Crane_Active()) (void)Emm_HomeAbort(idx);
+        return Emm_StopIdx(idx);
+
+    case 4U:                                       /* 使能 / 失能 */
+        if (len < 3U) {
+            return 2U;
+        }
+        if (Emm_Enable(idx, (pl[2] != 0U)) != 0U) {
+            return 1U;
+        }
+        return 0U;
+
+    case 5U:                                       /* 当前位置清零 */
+        if (Emm_ClearPos(idx) != 0U) {
+            return 1U;
+        }
+        return 0U;
+
+    case 6U:                                       /* 读回零状态 3B */
+        if (Emm_HomeStatusRead(idx) != 0U) {
+            return 1U;
+        }
+        return 0U;
+
+    case 7U:                                       /* 读回零参数 22 */
+        if (Emm_HomeParamsRead(idx) != 0U) {
+            return 1U;
+        }
+        return 0U;
+
+    case 8U:                                       /* 写回零参数 4C */
+        /* payload: cmd(1) ax(1) save(1) o_mode(1) o_dir(1) o_vel(2,LE)
+         *          o_tm(4,LE) sl_vel(2) sl_ma(2) sl_ms(2) potF(1)  → 18 字节 */
+        if (len != 18U || pl[2]>1U || pl[17]>1U) {
+            return 2U;
+        }
+        {
+            emm_home_param_t hp;
+
+            hp.o_mode = pl[3];
+            hp.o_dir  = pl[4];
+            hp.o_vel  = (uint16_t)((uint16_t)pl[5] | ((uint16_t)pl[6] << 8));
+            hp.o_tm   = (uint32_t)pl[7] | ((uint32_t)pl[8] << 8) |
+                        ((uint32_t)pl[9] << 16) | ((uint32_t)pl[10] << 24);
+            hp.sl_vel = (uint16_t)((uint16_t)pl[11] | ((uint16_t)pl[12] << 8));
+            hp.sl_ma  = (uint16_t)((uint16_t)pl[13] | ((uint16_t)pl[14] << 8));
+            hp.sl_ms  = (uint16_t)((uint16_t)pl[15] | ((uint16_t)pl[16] << 8));
+            hp.potF   = pl[17];
+
+            if ((hp.o_mode > 5U) || (hp.o_dir > 1U)) {
+                return 2U;
+            }
+            if (Emm_HomeParamsWrite(idx, &hp, pl[2]) != 0U) {
+                return 1U;
+            }
+            /* 回读与逐字段核对由 Crane_Service 管理。 */
+        }
+        return 0U;
+
+    case 9U:                                       /* 强制中断回零 9C */
+        if (Emm_HomeAbort(idx) != 0U) {
+            return 1U;
+        }
+        return 0U;
+
+    default:
+        return 3U;
+    }
+}
+
 static void on_frame(uint8_t type, uint16_t seq, const uint8_t *payload, uint16_t len)
 {
     uint8_t result = 0U;   /* 0=成功，非0表示失败原因（见 ACK 的 result 码） */
@@ -461,6 +611,7 @@ static void on_frame(uint8_t type, uint16_t seq, const uint8_t *payload, uint16_
         break;
 
     case MSG_SERVO_CMD:
+        if (Crane_Active()) { result=5U; break; }
         /* ★舵机角度指令（标定用）：payload = id(1) + deg(2, int16, 0.1°)
          *   id: 0=物料台 1=雷达伸缩 2=云台 3=夹取
          *   例：01 2C 03 → id=1, 0x032C=812 → 81.2°
@@ -479,6 +630,10 @@ static void on_frame(uint8_t type, uint16_t seq, const uint8_t *payload, uint16_
                 result = 0U;
             }
         }
+        break;
+
+    case MSG_CRANE_CMD:
+        result = handle_crane_cmd(payload, len);
         break;
 
     default:
@@ -550,6 +705,12 @@ void LinkTest_Init(void)
     Servo_Init();                   /* ★塔吊舵机：物料盘 + 夹爪，回到初始角度 */
 #endif
 
+    /* ★塔吊两台 CAN 电机（地址 5=上下伸缩, 6=前后伸缩）上电使能。
+     *   Chassis_Init() 刚连发了 5 帧，让出 2ms 等邮箱排空再使能塔吊，避免丢帧。 */
+    osDelay(2U);
+    (void)Emm_Enable(EMM_CRANE_LIFT, true);
+    (void)Emm_Enable(EMM_CRANE_EXT,  true);
+
 #if (SQUARE_TEST != 0U)
     /* 写死测试：上电就把四个角压进航点队列，直接进入 RUN，不等串口命令 */
     (void)Nav_PushStage(0U, s_square_pts,
@@ -606,8 +767,14 @@ void LinkTest_Step(void)
 //     step++;
 // }
 
-    Emm_Poll(now);              /* 每 20ms 向四台电机要一次位置 */
-    BspCan_Poll();              /* 把收到的 CAN 回包派发给 emm_v5 解析 */
+    BspCan_Poll();  /* 先处理上一拍回包，避免参数响应被超时或新查询覆盖 */
+    {
+        uint32_t sample = HAL_GetTick();
+        Crane_Service(sample, sample - s_last_pi_ms);
+    }
+    while (Uart1_Read(&b, 1) == 1) Frame_Feed(b, on_frame);
+    Emm_Poll(HAL_GetTick());
+    BspCan_Poll();
     Imu_Update(0.02f);          /* 陀螺仪：角速度预测 + 角度帧修正 */
     Odom_Update();              /* ★里程计：用最新的编码器值更新 x/y/yaw */
     /* ★底盘：RUN 时跟航点走，其它状态一律停 */
@@ -632,10 +799,6 @@ void LinkTest_Step(void)
 #if (SERVO_ENABLE != 0)
     Servo_Step();               /* 塔吊舵机：当前角度朝目标角度推进一小步（软启动） */
 #endif
-    /* ① 收帧 */
-    while (Uart1_Read(&b, 1) == 1) {
-        Frame_Feed(b, on_frame);
-    }
 
     /* ② 位姿 20Hz：每 50ms 一帧（和心跳完全不同频，不能放进同一个 if） */
 #if (POSE_ENABLE != 0)
@@ -699,18 +862,24 @@ void LinkTest_Step(void)
      * 内容：TEC / REC / LEC / 发送失败次数 / 四台回包计数
      * 用途：顿挫时一眼看出是"总线误码"还是"某台不回包"。 */
     if ((now - s_last_diag) >= 500U) {
-        uint8_t cd[8];
-        uint8_t tec = 0U, rec = 0U, lec = 0U;
-        uint32_t txf = 0U;
+        uint8_t cd[16];
+        bsp_can_diag_t diag;
 
         s_last_diag = now;
-        BspCan_Diag(&tec, &rec, &lec, &txf);
-        cd[0] = tec;
-        cd[1] = rec;
-        cd[2] = (uint8_t)(txf & 0xFFU);
-        cd[3] = lec;
+        BspCan_Diag(&diag);
+        cd[0] = diag.tec;
+        cd[1] = diag.rec;
+        cd[2] = (uint8_t)diag.tx_fail;
+        cd[3] = diag.lec;
         Emm_ReplyCounts(&cd[4]);
-        send_frame(MSG_CAN_DIAG, cd, 8U);
+        /* 保留前 8 字节布局。扩展为 ESR 标志、空邮箱、初始化错误、
+         * 发送超时计数高字节和原始接收帧数（小端）。 */
+        cd[8] = diag.flags;
+        cd[9] = diag.free_mailboxes;
+        cd[10] = diag.init_errors;
+        cd[11] = (uint8_t)(diag.tx_fail >> 8);
+        memcpy(&cd[12], &diag.rx_raw, sizeof(diag.rx_raw));
+        send_frame(MSG_CAN_DIAG, cd, (uint16_t)sizeof(cd));
 
 #if (SERVO_ENABLE != 0)
         /* ★同时上报四路舵机当前角度（0.1°），标定时对着看 */
@@ -726,6 +895,94 @@ void LinkTest_Step(void)
             send_frame(MSG_SERVO_ST, sd, (uint16_t)sizeof(sd));
         }
 #endif
+
+        /* ★塔吊两台 CAN 电机的累计位置（脉冲），每 500ms 一帧
+         *   [0..3] lift 位置 int32  [4..7] ext 位置 int32
+         *   [8]    6 台在线位图（bit0~3 底盘，bit4 上下，bit5 前后）
+         *   [9]    保留 */
+        {
+            uint8_t cs[18];
+            int32_t lp = Emm_PosTotal(EMM_CRANE_LIFT);
+            int32_t ep = Emm_PosTotal(EMM_CRANE_EXT);
+
+            cs[0] = (uint8_t)((uint32_t)lp & 0xFFU);
+            cs[1] = (uint8_t)(((uint32_t)lp >> 8) & 0xFFU);
+            cs[2] = (uint8_t)(((uint32_t)lp >> 16) & 0xFFU);
+            cs[3] = (uint8_t)(((uint32_t)lp >> 24) & 0xFFU);
+            cs[4] = (uint8_t)((uint32_t)ep & 0xFFU);
+            cs[5] = (uint8_t)(((uint32_t)ep >> 8) & 0xFFU);
+            cs[6] = (uint8_t)(((uint32_t)ep >> 16) & 0xFFU);
+            cs[7] = (uint8_t)(((uint32_t)ep >> 24) & 0xFFU);
+            cs[8] = Emm_OnlineMaskAll();
+            cs[9] = 0U;
+            {
+                int16_t rl = Emm_Rpm(EMM_CRANE_LIFT);
+                int16_t re = Emm_Rpm(EMM_CRANE_EXT);
+                cs[10] = (uint8_t)(rl & 0xFF);
+                cs[11] = (uint8_t)((rl >> 8) & 0xFF);
+                cs[12] = (uint8_t)(re & 0xFF);
+                cs[13] = (uint8_t)((re >> 8) & 0xFF);
+                cs[14] = (uint8_t)(Emm_CurRaw(EMM_CRANE_LIFT) & 0xFFU);
+                cs[15] = (uint8_t)((Emm_CurRaw(EMM_CRANE_LIFT) >> 8) & 0xFFU);
+                cs[16] = (uint8_t)(Emm_CurRaw(EMM_CRANE_EXT) & 0xFFU);
+                cs[17] = (uint8_t)((Emm_CurRaw(EMM_CRANE_EXT) >> 8) & 0xFFU);
+            }
+            send_frame(MSG_CRANE_ST, cs, (uint16_t)sizeof(cs));
+        }
+
+        /* ★塔吊回零状态/参数（0x88），每 500ms 一帧
+         *   [0] 上下回零状态  [1] 前后回零状态（bit0..5，0xFF=还没读到）
+         *   [2] 上下参数有效  [3] 前后参数有效
+         *   [4..18]  上下参数（15 字节，小端）
+         *   [19..33] 前后参数（15 字节，小端）
+         *   参数格式：o_mode(1) o_dir(1) o_vel(2) o_tm(4) sl_vel(2) sl_ma(2) sl_ms(2) potF(1) */
+        {
+            uint8_t cm[36U + 2U * CRANE_DIAG_BYTES];
+            emm_home_param_t hp;
+            uint8_t k;
+
+            memset(cm, 0, sizeof(cm));
+            cm[0] = Emm_HomeStatus(EMM_CRANE_LIFT);
+            cm[1] = Emm_HomeStatus(EMM_CRANE_EXT);
+
+            for (k = 0U; k < 2U; k++) {
+                uint8_t idx = (k == 0U) ? (uint8_t)EMM_CRANE_LIFT : (uint8_t)EMM_CRANE_EXT;
+                uint8_t base = (uint8_t)(4U + k * 15U);
+
+                if (Emm_HomeParamsGet(idx, &hp) != 0U) {
+                    cm[2U + k] = 1U;
+                    cm[base + 0U] = hp.o_mode;
+                    cm[base + 1U] = hp.o_dir;
+                    cm[base + 2U] = (uint8_t)(hp.o_vel & 0xFFU);
+                    cm[base + 3U] = (uint8_t)((hp.o_vel >> 8) & 0xFFU);
+                    cm[base + 4U] = (uint8_t)(hp.o_tm & 0xFFU);
+                    cm[base + 5U] = (uint8_t)((hp.o_tm >> 8) & 0xFFU);
+                    cm[base + 6U] = (uint8_t)((hp.o_tm >> 16) & 0xFFU);
+                    cm[base + 7U] = (uint8_t)((hp.o_tm >> 24) & 0xFFU);
+                    cm[base + 8U] = (uint8_t)(hp.sl_vel & 0xFFU);
+                    cm[base + 9U] = (uint8_t)((hp.sl_vel >> 8) & 0xFFU);
+                    cm[base + 10U] = (uint8_t)(hp.sl_ma & 0xFFU);
+                    cm[base + 11U] = (uint8_t)((hp.sl_ma >> 8) & 0xFFU);
+                    cm[base + 12U] = (uint8_t)(hp.sl_ms & 0xFFU);
+                    cm[base + 13U] = (uint8_t)((hp.sl_ms >> 8) & 0xFFU);
+                    cm[base + 14U] = hp.potF;
+                }
+            }
+            cm[34] = Emm_HomeWriteStatus(EMM_CRANE_LIFT);
+            cm[35] = Emm_HomeWriteStatus(EMM_CRANE_EXT);
+            Crane_Diag(EMM_CRANE_LIFT, cm+36);
+            Crane_Diag(EMM_CRANE_EXT, cm+36+CRANE_DIAG_BYTES);
+            send_frame(MSG_CRANE_HOME, cm, (uint16_t)sizeof(cm));
+        }
+
+        /* ★调试：最近收到的原始 CAN 帧（0x89） */
+        {
+            uint8_t rb[1U + 8U * 13U];
+            uint8_t rn = Emm_RawSnapshot(rb, (uint8_t)sizeof(rb));
+            if (rn > 0U) {
+                send_frame(MSG_CAN_RAW, rb, (uint16_t)rn);
+            }
+        }
     }
 
     /* ⑤ 串口屏内容（内部有 dirty 判断，内容没变就不会真发） */
@@ -760,5 +1017,4 @@ void LinkTest_Step(void)
         send_frame(MSG_EVENT, hb, 10U);  /* evt=0 即心跳 */
     }
 
-     }
-    
+}

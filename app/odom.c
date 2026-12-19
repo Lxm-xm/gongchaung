@@ -63,6 +63,7 @@
  *     记混了会把误差放大一倍而不是消除。
  */
 #include "odom.h"
+#include "wheel_direction.h"
 #include "emm_v5_wrap.h"
 #include "imu.h"        /* 陀螺仪：只用于替换 yaw 的来源，不参与通信 */
 #include <math.h>
@@ -136,12 +137,6 @@ void Odom_Update(void)
     float   dx, dy, dyaw, c, s;
     uint8_t i;
 
-    /* ★和 chassis.c 的 s_invert[] 必须一致：右前(下标1)、右后(下标3)
-     * 是镜像安装，编码器正方向对应整车后退。下发转速已经取反了，
-     * 这里读回来的编码器增量也必须取反，否则车走直了 odom 会算错。 */
-    static const uint8_t s_pos_invert[EMM_COUNT] = { 0U, 1U, 0U, 1U };
-    /*                                               LF  RF  LB  RB  */
-
     /* ═══ ① 四轮增量 → 毫米 ═══
      * delta 是两个"累计值"相减，所以不管中间转过多少圈都对
      * （解卷绕在 emm_v5.c 里已经做过了，这里拿到的是连续值）。 */
@@ -166,7 +161,7 @@ void Odom_Update(void)
         delta = pos - s_last[i];                /* 这一拍转了多少脉冲 */
         s_last[i] = pos;                        /* 记住，供下一拍用 */
         d[i] = (float)delta / COUNTS_PER_MM;    /* 换算成毫米 */
-        if (s_pos_invert[i] != 0U) d[i] = -d[i];
+        if (Wheel_Inverted(i)) d[i] = -d[i];
     }
 
     /* ═══ ② 麦轮逆解：四轮位移 → 车体运动 ═══

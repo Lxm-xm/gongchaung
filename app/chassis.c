@@ -41,11 +41,12 @@
  * ══════════════════════════════════════════════════════════════════════
  *   1) 先把车**架起来**（轮子离地），确认方向：
  *      发一个目标点 (300, 0)，四个轮子应该同时向前转（车头方向）
- *      如果某个轮子反向 → 把 s_invert[] 里对应位置改成 1
+ *      如果某个轮子反向，核对 wheel_direction.h 中该轮的安装方向
  *   2) 再放到地上、低速（先把 VMAX_MMPS 改成 150）走 300mm
  *   3) 确认走的方向对（往 x 正方向）、没有画龙，再逐步提高速度
  */
 #include "chassis.h"
+#include "wheel_direction.h"
 #include "emm_v5_wrap.h"
 #include "odom.h"
 #include "nav.h"
@@ -87,6 +88,8 @@
  *   而不是"斜着一边走一边转"。
  *   5° 是个折中：太小会在最后几度反复挪，太大转向不平顺。 */
 #define TURN_INPLACE_DEG    5.0f
+/* 只在已对准航向的停稳点平移阶段检查，不限制起步前的原地转向。 */
+#define LEG_YAW_LIMIT_DEG   15.0f
 /* 转角前"完全停住"的时间（毫秒）。
  * 0 = 不停顿，进圈直接开始原地转（动作连贯但看起来是"边走边转"）；
  * 200 = 先彻底停死 200ms，再原地转（教科书式直角转弯，也更利于拍照/对位）。 */
@@ -151,14 +154,6 @@ static uint32_t         s_yaw_t_ms;                 /* 上一拍的时刻 */
 static uint8_t          s_yaw_last_init;            /* 1 = 已有上一拍 */
 static float            s_yaw_rate_dps;             /* 实测角速度 °/s */
 static uint8_t          s_fault_sent;              /* 掉线故障只报一次 */
-
-/* ★方向修正表：某台电机装反了，就把对应位置 1。
- *   这样只改这张表，不用动下面的运动学公式（公式一改，横移和转向全乱）。
- *
- *   实测：2、4 号（下标 1、3）是镜像安装，需要取反才能和 1/3 同向。
- *   如果换车/换电机，重新做一次"架起来看四轮转向"的测试再改这里。 */
-static const uint8_t s_invert[EMM_COUNT] = { 0U, 1U, 0U, 1U };
-/*                                            LF  RF  LB  RB  */
 
 /* 视觉对位的临时目标（世界系） */
 static float    s_move_x;
@@ -232,7 +227,7 @@ static void apply(float vx, float vy, float w_dps)
             float   rpm_f = v[i] * 60.0f / (3.14159265f * WHEEL_D_MM);
             int16_t rpm;
 
-            if (s_invert[i] != 0U) rpm_f = -rpm_f;
+            if (Wheel_Inverted(i)) rpm_f = -rpm_f;
 
             rpm = (int16_t)rpm_f;
             /* 上面已经按比例缩放过，这里只做最后的安全钳位 */
@@ -255,14 +250,14 @@ static void apply(float vx, float vy, float w_dps)
          *   表现是车尾段一顿一顿。所以要求连续 3 拍（60ms）都是 0 才急停。 */
         if ((target[0] == 0) && (target[1] == 0) &&
             (target[2] == 0) && (target[3] == 0)) {
-            s_zero_cnt++;
+            if (s_zero_cnt < 3U) s_zero_cnt++;
         } else {
             s_zero_cnt = 0U;
         }
 
         if (s_zero_cnt >= 3U) {
             if (s_stopped == 0U) {          /* 只在"还在动"时发一次急停 */
-                (void)Emm_AllStop();
+                if (Emm_AllStop() != 0U) return;
                 s_stopped = 1U;
             }
             for (i = 0U; i < EMM_COUNT; i++) {
@@ -408,7 +403,7 @@ void Chassis_Init(void)
 
     /* ★主动停一次：电机独立供电，可能还带着上次的转速命令。
      * 只复位 MCU 不会复位电机，不主动停的话电机会继续按旧转速转。 */
-    (void)Emm_AllStop();
+    s_stopped = (Emm_AllStop() == 0U) ? 1U : 0U;
 }
 
 void Chassis_SetEventCallback(chassis_evt_cb_t cb)
@@ -420,9 +415,17 @@ void Chassis_Stop(void)
 {
     uint8_t i;
 
-    if (s_stopped != 0U) return;            /* 已经停了，不要每 20ms 刷一次 CAN */
+    /* 即使轮速已归零，也要清除上一段的朝向和差分历史。 */
+    s_mode = MODE_IDLE;
+    s_turn_phase = 0U;
+    s_leg_started = 0U;
+    s_zero_cnt = 0U;
+    s_yaw_last_init = 0U;
+    s_yaw_rate_dps = 0.0f;
+    if (s_stopped != 0U) return;
 
-    (void)Emm_AllStop();                    /* 广播：四台同一个帧里同时停 */
+    /* 未入发送邮箱时不置已停标记，下一拍继续请求停车。 */
+    if (Emm_AllStop() != 0U) return;
 
 #if (CHASSIS_SYNC_START != 0)
     /* ★同步模式下要额外清"缓存区"：如果还有没被触发的旧命令，
@@ -440,9 +443,6 @@ void Chassis_Stop(void)
 #endif
 
     s_stopped = 1U;
-    s_mode    = MODE_IDLE;
-    s_turn_phase  = 0U;          /* 停车后转角状态机复位 */
-    s_leg_started = 0U;          /* 下一段重新取起始朝向 */
 }
 
 
@@ -594,6 +594,11 @@ void Chassis_Update(void)
 
             /* ── 阶段②：朝本段方向直行到点 ── */
             if (d >= ARRIVE_MM) {
+                if (fabsf(norm180(s_leg_yaw - Odom_YawDeg())) > LEG_YAW_LIMIT_DEG) {
+                    Chassis_Stop();
+                    if (s_evt != 0) s_evt(EVT_FAULT, FAULT_HEADING, tp.stage);
+                    return;
+                }
                 track(tp.x_mm, tp.y_mm, s_leg_yaw);
                 return;
             }

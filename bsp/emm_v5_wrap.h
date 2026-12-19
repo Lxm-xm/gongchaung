@@ -33,6 +33,7 @@
 #define EMM_ACC   190U
 
 /* ── 原工程的电机接口（内部转调官方 Emm_V5_xxx） ── */
+uint8_t Emm_Node(uint8_t idx);
 void    Emm_Init(void);
 uint8_t Emm_Enable(uint8_t idx, bool en);
 uint8_t Emm_SetSpeed(uint8_t idx, int16_t rpm);
@@ -76,7 +77,7 @@ uint8_t Emm_PosControl(uint8_t idx, int8_t dir, uint16_t rpm, uint8_t acc,
 /**
  * @brief 触发回零（手册 5.4.2，功能码 0x9A）
  * @param mode 0=单圈就近  1=单圈方向  2=无限位碰撞回零（推荐塔吊用）
- *             3/4=限位开关回零（装了限位开关才用）
+ *             3=限位开关，4=绝对坐标零点，5=上次掉电位置
  */
 uint8_t Emm_Home(uint8_t idx, uint8_t mode);
 
@@ -91,5 +92,51 @@ uint8_t Emm_OnlineIdx(uint8_t idx);
 
 /** 6 台在线位图（bit0~3 底盘，bit4 上下，bit5 前后） */
 uint8_t Emm_OnlineMaskAll(void);
+
+/* ── 回零状态（3B）与回零参数（22/4C）── */
+
+typedef struct {
+    uint8_t  o_mode;    /* 回零模式 0..5（2=无限位碰撞回零） */
+    uint8_t  o_dir;     /* 回零方向 0/1 */
+    uint16_t o_vel;     /* 回零速度 RPM */
+    uint32_t o_tm;      /* 回零超时 ms */
+    uint16_t sl_vel;    /* 碰撞检测转速 */
+    uint16_t sl_ma;     /* 碰撞检测电流 mA */
+    uint16_t sl_ms;     /* 碰撞检测时间 ms */
+    uint8_t  potF;      /* 上电自动回零 0/1 */
+} emm_home_param_t;
+
+/** 读回零状态（3B）：返回最近一次回包的状态字节，0xFF=还没读到。
+ *  bit0 Enc_Rdy  bit1 Cal_Rdy  bit2 Org_SF(正在回零)  bit3 Org_CF(回零失败)
+ *  bit4 Otp_TF   bit5 Ocp_TF */
+uint8_t Emm_HomeStatus(uint8_t idx);
+
+/** 主动发一次"读回零状态"（3B）。返回 0=已发 1=失败 */
+uint8_t Emm_HomeStatusRead(uint8_t idx);
+
+/** 读回零参数（22）。返回 0=已发 1=失败；结果用 Emm_HomeParamsGet 取 */
+uint8_t Emm_HomeParamsRead(uint8_t idx);
+
+/** 写回零参数（4C）。save=1 表示存到电机（掉电不丢）。
+ *  返回 0=已发 1=失败；是否会接受要看电机回包（02/EE） */
+uint8_t Emm_HomeParamsWrite(uint8_t idx, const emm_home_param_t *p, uint8_t save);
+
+/** 取回零参数：1=有效并填好 out；0=还没读到 */
+uint8_t Emm_HomeParamsGet(uint8_t idx, emm_home_param_t *out);
+
+/** 强制中断并退出回零（9C） */
+uint8_t Emm_HomeAbort(uint8_t idx);
+
+/** 最近一次"写回零参数"电机的应答：0=没收到 0x02=成功 0xE2=参数错 0xEE=格式错 */
+uint8_t Emm_HomeWriteStatus(uint8_t idx);
+
+/** 调试：取最近收到的原始 CAN 帧（[n][id4 LE][len][data8]...），返回字节数 */
+uint8_t Emm_RawSnapshot(uint8_t *out, uint8_t cap);
+
+/** 实时转速 RPM（0x35 回包，带符号；0=没读到/静止） */
+int16_t Emm_Rpm(uint8_t idx);
+
+/** 相电流（0x27，mA） */
+uint16_t Emm_CurRaw(uint8_t idx);
 
 #endif

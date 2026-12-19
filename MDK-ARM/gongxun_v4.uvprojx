@@ -490,6 +490,11 @@
               <FilePath>../bsp/emm_v5_wrap.c</FilePath>
             </File>
             <File>
+              <FileName>crane_home.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../bsp/crane_home.c</FilePath>
+            </File>
+            <File>
               <FileName>imu.c</FileName>
               <FileType>1</FileType>
               <FilePath>../bsp/imu.c</FilePath>

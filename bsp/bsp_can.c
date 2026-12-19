@@ -28,7 +28,9 @@ static QueueHandle_t   s_q;   /* 收包队列：中断往里塞，任务往外�
 static bsp_can_rx_cb_t s_cb;
 
 /* 诊断：发送失败次数（邮箱满/超时）。用来判断"是不是压根没发出去"。 */
-static uint32_t s_tx_fail;  /* 收到报文后的回调，谁想收 CAN 谁注册 */
+static uint32_t s_tx_fail;
+static volatile uint32_t s_rx_raw;  /* 中断从 FIFO0 取出的总帧数，含非电机帧 */
+static uint8_t s_init_errors;
 
 void BspCan_Init(void)
 {
@@ -36,6 +38,7 @@ void BspCan_Init(void)
 
     /* 队列长度 32：任务每 20ms 轮询一次，32 条足够缓冲突发的一串报文 */
     s_q = xQueueCreate(32, sizeof(can_item_t));
+    s_init_errors = (s_q == 0) ? 1U : 0U;
 
     /* ★★ 配置接收过滤器：接受所有报文（mask=0 表示所有位都不关心）。
      * STM32 的 CAN 过滤器不配的话，默认一个报文都不收，
@@ -50,12 +53,13 @@ void BspCan_Init(void)
     f.FilterFIFOAssignment = CAN_RX_FIFO0;
     f.FilterActivation = ENABLE;
     f.SlaveStartFilterBank = 14;
-    (void)HAL_CAN_ConfigFilter(&hcan1, &f);
+    if (HAL_CAN_ConfigFilter(&hcan1, &f) != HAL_OK) s_init_errors |= 2U;
 
     /* 启动 CAN，并打开 FIFO0 的"有报文"中断。
      * ★必须 ActivateNotification，否则 CAN 收到报文也不进中断。 */
-    (void)HAL_CAN_Start(&hcan1);
-    (void)HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING);
+    if (HAL_CAN_Start(&hcan1) != HAL_OK) s_init_errors |= 4U;
+    if (HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING) != HAL_OK)
+        s_init_errors |= 8U;
 }
 
 /**
@@ -93,6 +97,18 @@ uint8_t BspCan_SendExt(uint32_t ext_id, const uint8_t *data, uint8_t len)
     return 0U;
 }
 
+uint8_t BspCan_WaitTxIdle(uint32_t timeout_ms)
+{
+    uint32_t start = HAL_GetTick();
+    while (HAL_CAN_GetTxMailboxesFreeLevel(&hcan1) != 3U) {
+        if (HAL_GetTick() - start >= timeout_ms) {
+            s_tx_fail++;
+            return 1U;
+        }
+    }
+    return 0U;
+}
+
 /**
  * 接收中断里调用：把 FIFO0 里积压的报文全部取出塞进队列。
  * ★注意：本函数必须由 HAL_CAN_RxFifo0MsgPendingCallback() 调用（中断上下文），
@@ -114,6 +130,7 @@ void BspCan_OnRxIsr(void)
     for (;;) {
         memset(&it, 0, sizeof(it));                            /* ★先清零，再收数据（顺序不能反） */
         if (HAL_CAN_GetRxMessage(&hcan1, CAN_RX_FIFO0, &rx, it.data) != HAL_OK) break;
+        s_rx_raw++;
 
         it.id  = (rx.IDE == CAN_ID_EXT) ? rx.ExtId : rx.StdId;  /* 统一存 id，不再区分标准/扩展 */
         it.len = (uint8_t)rx.DLC;
@@ -148,12 +165,15 @@ void BspCan_SetRxCallback(bsp_can_rx_cb_t cb) { s_cb = cb; }
  * 没有错误计数就只能靠猜。ESR 里 TEC/REC 是 CAN 控制器自己统计的
  * 发送/接收错误次数，最能说明总线健康度。
  */
-void BspCan_Diag(uint8_t *tec, uint8_t *rec, uint8_t *lec, uint32_t *tx_fail)
+void BspCan_Diag(bsp_can_diag_t *diag)
 {
-    uint32_t esr = CAN1->ESR;
-
-    if (tec != 0)     *tec     = (uint8_t)(esr & 0xFFU);         /* 发送错误计数 */
-    if (rec != 0)     *rec     = (uint8_t)((esr >> 8) & 0xFFU);  /* 接收错误计数 */
-    if (lec != 0)     *lec     = (uint8_t)((esr >> 4) & 0x07U);  /* 最近错误类型 */
-    if (tx_fail != 0) *tx_fail = s_tx_fail;
+    const uint32_t esr = CAN1->ESR;
+    diag->tec = (uint8_t)((esr & CAN_ESR_TEC) >> CAN_ESR_TEC_Pos);
+    diag->rec = (uint8_t)((esr & CAN_ESR_REC) >> CAN_ESR_REC_Pos);
+    diag->lec = (uint8_t)((esr & CAN_ESR_LEC) >> CAN_ESR_LEC_Pos);
+    diag->flags = (uint8_t)(esr & (CAN_ESR_EWGF | CAN_ESR_EPVF | CAN_ESR_BOFF));
+    diag->free_mailboxes = (uint8_t)HAL_CAN_GetTxMailboxesFreeLevel(&hcan1);
+    diag->init_errors = s_init_errors;
+    diag->tx_fail = s_tx_fail;
+    diag->rx_raw = s_rx_raw;
 }
