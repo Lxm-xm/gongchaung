@@ -118,11 +118,11 @@
 #define DECEL_MMPS2       400.0f
 
 /* 到位判定 */
-#define ARRIVE_MM         20.0f      /* 位置误差 < 25mm */
+#define ARRIVE_MM          8.0f      /* 停稳航点的位置误差须小于 8 mm */
 #define ARRIVE_YAW_DEG     2.3f      /* 角度误差 < 1.0°（越准，起步方向越正；
                                       * 但太小会在目标角附近反复微调、多花时间） */
 #define PASS_MM           60.0f      /* 擦过半径：中间点不需要停稳，进这个圈就换下一个点 */
-#define MOVE_ARRIVE_MM     8.0f      /* 视觉对位要求更准：8mm */
+#define MOVE_ARRIVE_MM     8.0f      /* 视觉对位独立阈值：8mm */
 #define MOVE_TIMEOUT_MS  3000U       /* 对位超过 3 秒判定失败 */
 
 /* 转速死区：绝对值小于这个数就按 0 处理 */
