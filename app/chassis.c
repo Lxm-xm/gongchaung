@@ -61,7 +61,7 @@
 #define HALF_DIAG_MM      202.7f     /* L+W（半对角），转弯半径用 */
 
 /* 速度限制 */
-#define VMAX_MMPS         600.0f     /* 平移最大速度 mm/s */
+#define VMAX_MMPS         ((float)CHASSIS_VMAX_MMPS)     /* 平移最大速度 mm/s */
 #define WMAX_DPS          120.0f      /* 旋转最大角速度 °/s */
 #define RPM_MAX           400        /* 单轮最大转速，防止写错参数飙车 */
 

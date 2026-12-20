@@ -21,6 +21,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#ifndef CHASSIS_VMAX_MMPS
+#define CHASSIS_VMAX_MMPS 600
+#endif
+
 /** 事件回调：由上层（link_test）注册，用来把事件包成 0x81 发给上位机 */
 typedef void (*chassis_evt_cb_t)(uint8_t evt, uint8_t arg1, uint8_t arg2);
 

@@ -52,6 +52,7 @@
 #define MSG_SERVO_ST        0x86U   /* ★舵机状态：4 路当前角度（int16，0.1°）×4 = 8 字节 */
 #define MSG_CRANE_ST        0x87U   /* ★塔吊电机状态：lift脉冲(4)+ext脉冲(4)+在线位图(1)+保留(1) */
 #define MSG_CRANE_HOME      0x88U   /* ★塔吊回零状态/参数：状态(2)+有效(2)+参数(15×2)+4C应答(2)+诊断(16×2) */
+#define MSG_WHEELS          0x8AU   /* 10 Hz，LF RF LB RB 原始电机方向，计数、命令和位置回包次数 */
 #define MSG_CAN_RAW         0x89U   /* 调试：最近收到的原始 CAN 帧 */
 
 /* ---------------- 0x12 的 mode 字段 ----------------
