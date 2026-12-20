@@ -85,6 +85,8 @@ int main(void) {
     Chassis_SetEventCallback(event);
     start(0);
     assert(rpm[1]<0 && rpm[2]>0 && rpm[3]<0 && rpm[4]>0);
+    for (int k=1; k<=4; ++k)
+        assert(fabsf(rpm[k]) <= CHASSIS_VMAX_MMPS * 60.0f / (80.0f * 3.14159265f));
     /* Perfect wheel tracking, no IMU errors. */
     for(int i=0;i<500 && !Nav_Empty();i++) {
         for(int k=1;k<=4;k++) pos[k]+=(int32_t)lroundf(rpm[k]*65536.0f/3000.0f);

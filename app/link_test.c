@@ -161,6 +161,22 @@ static void send_pose(void)
      *   烧录确认无误后，把这行改回： p.fault = s_fault; */
     p.fault     = (uint16_t)(0xE700U | s_fault);
 
+    /* 复用已缓存的 0x36 位置，不额外查询 CAN。先发四轮，再发位姿，
+     * 让上位机继续以位姿到达时间作为下发窗口基准。 */
+    struct __attribute__((packed)) {
+        uint32_t tick_ms;
+        int32_t counts[4];
+        int16_t command_rpm[4];
+        uint8_t replies[4];
+        uint16_t vmax_mmps;
+    } wheels = { .tick_ms = HAL_GetTick(), .vmax_mmps = CHASSIS_VMAX_MMPS };
+    _Static_assert(sizeof wheels == 34 && EMM_COUNT == 4, "wheel telemetry layout");
+    for (uint8_t i = 0; i < EMM_COUNT; ++i) {
+        wheels.counts[i] = Emm_PosTotal(i);
+        wheels.command_rpm[i] = Chassis_LastRpm(i);
+    }
+    Emm_ReplyCounts(wheels.replies);
+    send_frame(MSG_WHEELS, (const uint8_t *)&wheels, sizeof wheels);
     send_frame(MSG_POSE, (const uint8_t *)&p, (uint16_t)sizeof(p));
     s_pose_cnt++;
 }

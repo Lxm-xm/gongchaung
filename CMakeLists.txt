@@ -61,6 +61,11 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/link
 )
 
+option(LOW_SPEED_TEST "Limit translation to 300 mm/s for straight tests" OFF)
+if(LOW_SPEED_TEST)
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE CHASSIS_VMAX_MMPS=300)
+endif()
+
 # Add project symbols (macros)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined symbols
