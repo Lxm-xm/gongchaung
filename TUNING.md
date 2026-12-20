@@ -22,7 +22,7 @@
 | `RPM_MAX` | `app/chassis.c` | 120 | 单轮转速上限（防飙车） |
 | `KP_POS` | `app/chassis.c` | 2.0 | 位置环增益（冲过头就调小） |
 | `KP_YAW` | `app/chassis.c` | 4.0 | 航向环增益（画龙就调小） |
-| `ARRIVE_MM` | `app/chassis.c` | 25 | 停稳点判定半径 |
+| `ARRIVE_MM` | `app/chassis.c` | 8 | 停稳点判定半径 |
 | `ARRIVE_YAW_DEG` | `app/chassis.c` | 3 | 停稳点角度容差 |
 | `PASS_MM` | `app/chassis.c` | 60 | 擦过半径（中间点不停） |
 | `ENC_PER_REV` | `bsp/emm_v5.c` | 65536 | 编码器一圈脉冲 |
@@ -217,7 +217,7 @@ RPM_MAX      120 → 100 → 80 ...
 | 车头画龙 | `KP_YAW` 太大 | 调 ⑤ |
 | 到点冲过头 | `KP_POS` 太大 或 `VMAX` 太大 | 调 ⑥⑦ |
 | 中间点也停车（该擦过） | `flags` 位没设对 | 上位机发点时 bit0=0 |
-| 停不到 25mm 内 | 打滑 / `ARRIVE_MM` 太小 | 先看是不是打滑 |
+| 停不到 8mm 内 | 打滑 / `ARRIVE_MM` 太小 | 先看是不是打滑 |
 | 定位"瞬移"一大段 | `Odom_Init` 没记住初始读数 | 检查 `odom.c` |
 
 ---

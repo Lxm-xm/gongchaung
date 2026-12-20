@@ -95,7 +95,7 @@ int main(void) {
     }
     step();
     printf("straight x=%.1f y=%.1f arrivals=%u\n", Odom_X(), Odom_Y(), arrivals);
-    assert(fabsf(1200-Odom_X())<20 && arrivals==1 && Chassis_IsStill());
+    assert(hypotf(1200-Odom_X(), Odom_Y()) < 8.0f && arrivals==1 && Chassis_IsStill());
     /* Close the yaw loop using the real left/right address pairs.
      * Ideal wheel tracking, no slip or CAN delay. Apply a rightward disturbance. */
     start(0);
@@ -109,6 +109,7 @@ int main(void) {
     }
     step();
     printf("disturbed x=%.1f y=%.1f yaw=%.2f faults=%u\n",Odom_X(),Odom_Y(),heading,faults);
+    assert(hypotf(1200-Odom_X(), Odom_Y()) < 8.0f);
     assert(!faults && arrivals==2 && fabsf(heading)<1 && Chassis_IsStill());
     start(0);
     heading=-5;
