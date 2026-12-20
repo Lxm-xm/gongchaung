@@ -25,6 +25,7 @@
 #include "link_test.h"
 #include "uart1.h"
 #include "frame.h"
+#include "stage_request.h"
 #include "nav.h"          /* NavPoint_t / Nav_PushStage / Nav_Count */
 #include "main.h"          /* HAL_GetTick()：毫秒计数 */
 #include <string.h>        /* memcpy */
@@ -69,6 +70,7 @@ typedef enum {
 static mission_state_t s_mission = MISSION_IDLE; /* 当前任务状态 */
 
 /*0x11 变量*/
+static StageReceipt s_stage_receipt;
 static uint16_t s_last_stage = 0xFFFFU; /* 还没有收到过0x11 */
 static uint8_t  s_last_wp    = 0U;
 
@@ -336,6 +338,7 @@ static uint8_t handle_mission_cmd(const uint8_t *pl, uint16_t len)
         if (s_mission != MISSION_IDLE) {
             return 1U;                    /* 已经在跑/暂停/故障：拒绝重复启动 */
         }
+        s_stage_receipt.valid = false;  /* 仅成功 START 开启新的序号空间 */
         Nav_Clear();                      /* ★必须清：上一轮的残留航点不清掉，
                                            *   第二轮会从"上一轮剩下的点"开始走 */
 
@@ -599,11 +602,7 @@ static void on_frame(uint8_t type, uint16_t seq, const uint8_t *payload, uint16_
         break;
 
     case MSG_STAGE_PLAN:
-        if (len < sizeof(frame_stage_hdr_t)) {
-            result = 2U;
-        } else {
-            result = handle_stage_plan(payload, len);
-        }
+        result = StageRequest_Apply(&s_stage_receipt, seq, payload, len, handle_stage_plan);
         break;
 
     case MSG_WAYPOINT_ADD:
@@ -673,6 +672,7 @@ static void on_frame(uint8_t type, uint16_t seq, const uint8_t *payload, uint16_
  */
 void LinkTest_Init(void)
 {
+    s_stage_receipt.valid = false;
     s_seq = 0U;
     s_last_hb = 0U;
     s_last_pose_ms = 0U;
